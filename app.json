@@ -1,15 +1,19 @@
 {
   "expo": {
-    "name": "inkforge-app",
+    "name": "墨铸码字",
     "slug": "inkforge-app",
-    "version": "1.0.0",
+    "version": "0.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
+    "scheme": "inkforge",
     "userInterfaceStyle": "light",
+    "newArchEnabled": true,
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.inkforge.app"
     },
     "android": {
+      "package": "com.inkforge.app",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
