@@ -9,14 +9,16 @@ import { WritingScreen } from './src/screens/WritingScreen'
 import { OutlineScreen } from './src/screens/OutlineScreen'
 import { CharacterScreen } from './src/screens/CharacterScreen'
 import { NameScreen } from './src/screens/NameScreen'
+import { InspirationScreen } from './src/screens/InspirationScreen'
 
-type TabKey = 'writing' | 'outline' | 'characters' | 'names'
+type TabKey = 'writing' | 'outline' | 'characters' | 'names' | 'inspiration'
 
 const TABS: Array<{ key: TabKey; label: string; icon: string }> = [
   { key: 'writing', label: '码字', icon: '✎' },
   { key: 'outline', label: '大纲', icon: '▤' },
   { key: 'characters', label: '人物', icon: '◉' },
   { key: 'names', label: '取名', icon: '✦' },
+  { key: 'inspiration', label: '灵感', icon: '❖' },
 ]
 
 function Root() {
@@ -53,6 +55,7 @@ function Root() {
         {tab === 'outline' ? <OutlineScreen /> : null}
         {tab === 'characters' ? <CharacterScreen /> : null}
         {tab === 'names' ? <NameScreen /> : null}
+        {tab === 'inspiration' ? <InspirationScreen /> : null}
       </View>
       <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
         {TABS.map((t) => {

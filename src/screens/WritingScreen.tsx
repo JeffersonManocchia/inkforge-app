@@ -1,7 +1,6 @@
 /** 码字页：目录、编辑、排版预设、一键排版、查找替换、字数与自动保存状态。 */
 import React, { useEffect, useMemo, useState } from 'react'
 import {
-  Alert,
   Platform,
   Pressable,
   ScrollView,
@@ -10,14 +9,22 @@ import {
   TextInput,
   View,
 } from 'react-native'
-import { countChineseWords, type Volume } from '../core'
+import { countChineseWords, type ChapterVersion, type Volume } from '../core'
 import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
-import { Btn, Chip, Field, SectionTitle } from '../ui'
+import { Btn, Chip, EmptyHint, Field, SectionTitle } from '../ui'
 import { Sheet } from '../components/Sheet'
+import { BookShelfSheet } from '../components/BookShelfSheet'
+import { confirmAction, notice } from '../confirm'
 
 function fmtTime(ts: number) {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+function fmtDateTime(ts: number) {
+  const d = new Date(ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
 export function WritingScreen() {
@@ -36,6 +43,11 @@ export function WritingScreen() {
   const addChapter = useProject((s) => s.addChapter)
   const renameChapter = useProject((s) => s.renameChapter)
   const deleteChapter = useProject((s) => s.deleteChapter)
+  const selectChapter = useProject((s) => s.selectChapter)
+  const history = useProject((s) => s.history)
+  const pushVersion = useProject((s) => s.pushVersion)
+  const restoreVersion = useProject((s) => s.restoreVersion)
+  const deleteVersion = useProject((s) => s.deleteVersion)
 
   const book = useMemo(() => selectCurrentBook({ books, currentBookId }), [books, currentBookId])
   const chapter = useMemo(
@@ -45,6 +57,8 @@ export function WritingScreen() {
   const preset = presets.find((p) => p.id === presetId) ?? presets[0]
 
   const [catalogOpen, setCatalogOpen] = useState(false)
+  const [shelfOpen, setShelfOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const [replaceText, setReplaceText] = useState('')
@@ -67,17 +81,57 @@ export function WritingScreen() {
 
   const matchCount = findText && chapter ? chapter.content.split(findText).length - 1 : 0
 
+  const versions = useMemo(
+    () =>
+      history
+        .filter((h) => h.chapterId === chapter?.id)
+        .slice()
+        .reverse(),
+    [history, chapter?.id]
+  )
+
   function doReplaceAll() {
     if (!chapter || !findText) return
+    if (matchCount === 0) {
+      notice('未找到匹配内容', `本章没有找到「${findText}」。`)
+      return
+    }
+    pushVersion(chapter.id, '替换前快照')
     updateContent(chapter.content.split(findText).join(replaceText))
     setFindOpen(false)
   }
 
+  function saveSnapshot() {
+    if (!chapter) return
+    const v = pushVersion(chapter.id, '手动快照')
+    if (v) notice('已保存快照', `已保存当前版本（${v.words} 字）。`)
+    else notice('未保存', '当前正文为空，或与最近一个历史版本内容相同。')
+  }
+
+  function askRestore(v: ChapterVersion) {
+    confirmAction(
+      '恢复历史版本',
+      `将把当前正文替换为 ${fmtDateTime(v.createdAt)} 的「${v.label}」（${v.words} 字）。当前正文会先自动保存为「恢复前快照」。`,
+      () => {
+        if (restoreVersion(v.id)) setHistoryOpen(false)
+      },
+      { confirmLabel: '恢复', destructive: false }
+    )
+  }
+
+  function askDeleteVersion(v: ChapterVersion) {
+    confirmAction(
+      '删除历史版本',
+      `确定删除 ${fmtDateTime(v.createdAt)} 的「${v.label}」？删除后不可恢复。`,
+      () => deleteVersion(v.id),
+      { confirmLabel: '删除' }
+    )
+  }
+
   function onDeleteChapter(id: string, title: string) {
-    Alert.alert('删除章节', `确定删除「${title}」？该操作会同时从本地草稿中移除本章。`, [
-      { text: '取消', style: 'cancel' },
-      { text: '删除', style: 'destructive', onPress: () => deleteChapter(id) },
-    ])
+    confirmAction('删除章节', `确定删除「${title}」？该操作会同时从本地草稿中移除本章。`, () => deleteChapter(id), {
+      confirmLabel: '删除',
+    })
   }
 
   const saveText =
@@ -97,16 +151,19 @@ export function WritingScreen() {
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <View style={{ flex: 1 }}>
+        <Pressable style={{ flex: 1, marginRight: 6 }} onPress={() => setShelfOpen(true)} accessibilityLabel="切换书籍">
           <Text style={styles.bookTitle} numberOfLines={1}>
-            {book?.title ?? '未命名作品'}
+            {book?.title ?? '未命名作品'} <Text style={styles.bookCaret}>▾</Text>
           </Text>
-          <Text style={styles.bookMeta}>
+          <Text style={styles.bookMeta} numberOfLines={1}>
             {book?.volumes.length ?? 0} 卷 · {totalWords} 字
+            {book?.targetWords && book.targetWords > 0
+              ? ` · 目标 ${book.targetWords} 字（${Math.min(100, Math.round((totalWords / book.targetWords) * 100))}%）`
+              : ''}
           </Text>
-        </View>
+        </Pressable>
         <Btn label="目录" small onPress={() => setCatalogOpen(true)} style={{ marginRight: 6 }} />
-        <Btn label="查找替换" small onPress={() => setFindOpen(true)} />
+        <Btn label="查找" small onPress={() => setFindOpen(true)} />
       </View>
 
       <View style={styles.chapterBar}>
@@ -117,6 +174,9 @@ export function WritingScreen() {
           placeholder="章节标题"
           placeholderTextColor="#a69d8e"
         />
+        <Pressable onPress={() => setHistoryOpen(true)} hitSlop={8} style={styles.historyBtn}>
+          <Text style={styles.historyBtnText}>历史{versions.length ? ` ${versions.length}` : ''}</Text>
+        </Pressable>
         <Text style={styles.chapterWords}>{chapterWords} 字</Text>
       </View>
 
@@ -188,8 +248,7 @@ export function WritingScreen() {
                   <Pressable
                     style={{ flex: 1 }}
                     onPress={() => {
-                      useProject.setState({ currentChapterId: c.id })
-                      useProject.getState().persist()
+                      selectChapter(c.id)
                       setCatalogOpen(false)
                     }}
                   >
@@ -212,6 +271,40 @@ export function WritingScreen() {
           </View>
         ))}
         {!book?.volumes.length ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
+      </Sheet>
+
+      <BookShelfSheet visible={shelfOpen} onClose={() => setShelfOpen(false)} />
+
+      {/* 时光机（本章历史版本） */}
+      <Sheet visible={historyOpen} title="时光机（本章）" onClose={() => setHistoryOpen(false)}>
+        <View style={styles.rowBetween}>
+          <Text style={styles.dim}>共 {versions.length} 个历史版本</Text>
+          <Btn label="+ 保存当前版本" small kind="primary" onPress={saveSnapshot} />
+        </View>
+        <Text style={styles.historyHint}>
+          一键排版、全部替换与恢复历史版本前都会自动保存快照；每章最多保留 50 个版本。
+        </Text>
+        {versions.map((v) => (
+          <View key={v.id} style={styles.versionCard}>
+            <View style={styles.versionHead}>
+              <Text style={styles.versionLabel}>{v.label}</Text>
+              <Text style={styles.dim}>{fmtDateTime(v.createdAt)}</Text>
+            </View>
+            <Text style={styles.versionPreview} numberOfLines={2}>
+              {v.content.replace(/\s+/g, ' ').slice(0, 90) || '（空）'}
+            </Text>
+            <View style={styles.versionFoot}>
+              <Text style={styles.dim}>{v.words} 字</Text>
+              <View style={{ flexDirection: 'row' }}>
+                <Btn label="删除" small onPress={() => askDeleteVersion(v)} style={{ marginRight: 6 }} />
+                <Btn label="恢复此版本" small kind="primary" onPress={() => askRestore(v)} />
+              </View>
+            </View>
+          </View>
+        ))}
+        {!versions.length ? (
+          <EmptyHint>本章还没有历史版本。可以点「保存当前版本」，或先做一次排版 / 替换。</EmptyHint>
+        ) : null}
       </Sheet>
 
       {/* 查找替换抽屉 */}
@@ -238,7 +331,31 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xs,
   },
   bookTitle: { fontSize: 18, fontWeight: '700', color: colors.text },
+  bookCaret: { fontSize: 12, color: colors.textDim, fontWeight: '400' },
   bookMeta: { fontSize: 11, color: colors.textDim, marginTop: 2 },
+  historyBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    backgroundColor: colors.panel,
+    marginRight: 8,
+  },
+  historyBtnText: { fontSize: 11.5, color: colors.accent, fontWeight: '600' },
+  historyHint: { fontSize: 11.5, color: colors.textDim, lineHeight: 18, marginBottom: 10 },
+  versionCard: {
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    padding: 10,
+    marginBottom: 10,
+  },
+  versionHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  versionLabel: { fontSize: 13, fontWeight: '700', color: colors.text },
+  versionPreview: { fontSize: 12.5, color: colors.text, lineHeight: 19, marginTop: 6 },
+  versionFoot: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 },
   chapterBar: {
     flexDirection: 'row',
     alignItems: 'center',

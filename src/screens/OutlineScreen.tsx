@@ -27,7 +27,12 @@ interface FlatRow {
 }
 
 export function OutlineScreen() {
-  const outlines = useProject((s) => s.outlines)
+  const currentBookId = useProject((s) => s.currentBookId)
+  const allOutlines = useProject((s) => s.outlines)
+  const outlines = useMemo(
+    () => allOutlines.filter((n) => n.bookId === currentBookId),
+    [allOutlines, currentBookId]
+  )
   const addOutline = useProject((s) => s.addOutline)
   const updateOutline = useProject((s) => s.updateOutline)
   const removeOutline = useProject((s) => s.removeOutline)
@@ -39,16 +44,18 @@ export function OutlineScreen() {
   const [detailOpen, setDetailOpen] = useState(false)
   const [renameId, setRenameId] = useState('')
   const [renameText, setRenameText] = useState('')
-  const seeded = useRef(false)
+  const seededFor = useRef('')
   const singleTap = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastTap = useRef<{ id: string; t: number } | null>(null)
 
   useEffect(() => {
-    if (!seeded.current && outlines.length === 0) {
-      seeded.current = true
-      addOutline(null, '主线剧情')
-    }
-  }, [outlines.length, addOutline])
+    if (!currentBookId) return
+    if (seededFor.current === currentBookId) return
+    seededFor.current = currentBookId
+    setDetailId('')
+    setDetailOpen(false)
+    if (outlines.length === 0) addOutline(null, '主线剧情')
+  }, [currentBookId, outlines.length, addOutline])
 
   useEffect(
     () => () => {

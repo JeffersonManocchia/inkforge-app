@@ -3,11 +3,15 @@
 墨铸（inkforge）的 Android 移动端，基于 **React Native 新架构（Expo SDK 58 / RN 0.88）**。
 与桌面端共享同一份 TypeScript 领域核心（文档分块、排版、大纲树与导图布局、人物关系图与重要性、取名器算法），数据模型与桌面端 `ProjectData` 兼容。
 
-## 功能（第一版 MVP）
+## 功能（第一版 MVP + M2 写作增强）
 
 | 模块 | 已实现 |
 |---|---|
 | 码字 | 多卷多章目录、章节切换/新建/重命名/删除、正文编辑、字数统计（本章/本次/全书）、排版预设（起点标准 / 番茄小说 / 纵横中文网）实时应用字号行距、一键排版、查找替换、本地自动保存状态 |
+| 书架（M2） | 码字页点书名打开：多书列表（作者 / 卷章 / 字数 / 目标字数进度）、切换书籍、新建 / 编辑 / 删除书籍；新书自动建卷建章并切换，切回旧书恢复上次章节 |
+| 时光机（M2） | 章节历史版本：手动保存快照；一键排版 / 全部替换 / 恢复版本前自动快照；查看预览、恢复（恢复前自动备份当前正文）、删除；每章最多 50 个版本 |
+| 灵感随笔（M2） | 底部「灵感」标签页：按书隔离，灵感增删改、标签筛选、置顶排序、时间与摘要展示 |
+| 多书隔离 | 人物、关系、大纲、灵感、时光机均按当前书过滤；切换书籍自动重置页面选中态 |
 | 大纲 / 思维导图 | 同一棵树双视图互切；大纲折叠展开；思维导图 SVG 渲染；**节点展开/收起（角标显示子节点数）**、**双击节点直接改名**、单击看详情、详情内编辑标题与细纲、增删节点、全部展开/收起 |
 | 人物 | 人物卡片增删改（性别/年龄/身份/阵营/外貌/性格/背景/简介/别名）；**角色重要性（男一/女一/男二/女二/男三/女三/重要配角/配角/反派/龙套）**，列表按重要性排序，关系图节点半径随重要性变化；关系图（缩放、点击选中）与关系增删 |
 | 取名器 | 9 大分类 / 39 子分类（人物、中国地名、异域地名、宇宙星球、东方势力、西方势力、招式秘籍、装备道具、天材地宝）；切换分类/子分类自动刷新；每个名字含逐段释义与整体寓意（点击卡片展开）；收藏持久化 |
@@ -23,9 +27,12 @@ inkforge-app/
 │  ├─ store.ts             zustand 状态 + 不可变更新 + 650ms 防抖自动保存
 │  ├─ storage.ts           AsyncStorage 读写（键 inkforge.project.v1）
 │  ├─ theme.ts / ui.tsx    主题与通用控件
+│  ├─ confirm.ts           跨平台确认 / 提示（原生 Alert，Web 用 window.confirm）
 │  ├─ components/Sheet.tsx 通用底部抽屉弹层
-│  └─ screens/             WritingScreen / OutlineScreen / CharacterScreen / NameScreen
+│  ├─ components/BookShelfSheet.tsx 书架弹层（多书管理）
+│  └─ screens/             WritingScreen / OutlineScreen / CharacterScreen / NameScreen / InspirationScreen
 ├─ scripts/sync-core.mjs   把桌面端核心编译产物同步到 src/core
+├─ docs/real-device-testing.md  M2 功能说明、真机测试所需环境与验收清单
 └─ android/ ios/           由 expo prebuild 生成（已 gitignore）
 ```
 
@@ -67,7 +74,9 @@ cd android && ./gradlew assembleRelease
 - **云同步**：桌面端已接入 WorkBuddy 云服务；移动端第一版以本地自动保存为主，尚未接入登录与云端同步。接口已抽象在 `src/core/sync/adapter.ts`（`SyncAdapter`），下一步按适配器实现 HTTP 同步，并在「我的/设置」页接入登录（移动端无官方 SDK，需走 REST 接口）。
 - **Word 导出**：移动端不包含 `format/exporter`（依赖 `docx` 的 Node 环境）；后续可在桌面端生成或引入纯 JS 导出方案。
 - **关系图**：当前支持缩放与节点点击，节点拖拽与手势平移留待下一版。
-- 桌面端已有的时光机历史版本、敏感词检测、灵感随笔、强制锁定等将在后续版本逐步补齐。
+- **已补齐（M2）**：多书书架、时光机历史版本、灵感随笔，并修复多书后人物 / 大纲串书的问题。
+- **尚未补齐**：敏感词检测、人物纠错、稿费激励 / 目标进度卡片、强制锁定、番茄钟、AI 能力、小说节点工作台；内联幽灵文字功能已按作者决定暂停，等本地词库扩充后再评估。
+- **真机测试**：本机没有 Android SDK，本轮完成了类型检查、Web / Android bundle 导出与无头 Chrome 交互测试（35/35），真机与 APK 构建所需环境、步骤与验收清单见 [`docs/real-device-testing.md`](docs/real-device-testing.md)。
 
 ## 仓库
 

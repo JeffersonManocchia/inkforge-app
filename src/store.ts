@@ -12,10 +12,12 @@ import {
   generateNameBatch,
   type Book,
   type Chapter,
+  type ChapterVersion,
   type Character,
   type CharacterRelation,
   type FormatPreset,
   type GeneratedName,
+  type InspirationNote,
   type NameCategoryId,
   type OutlineNode,
   type ProjectData,
@@ -77,6 +79,8 @@ interface AppState {
   characters: Character[]
   relations: CharacterRelation[]
   outlines: OutlineNode[]
+  history: ChapterVersion[]
+  inspirations: InspirationNote[]
   presets: FormatPreset[]
   favoriteNames: GeneratedName[]
   currentBookId: string
@@ -89,6 +93,12 @@ interface AppState {
   hydrate: () => Promise<void>
   persist: () => void
   flush: () => Promise<void>
+
+  addBook: (title: string, author?: string, targetWords?: number) => Book | null
+  updateBook: (bookId: string, patch: Partial<Pick<Book, 'title' | 'author' | 'targetWords'>>) => void
+  deleteBook: (bookId: string) => boolean
+  selectBook: (bookId: string) => void
+  selectChapter: (chapterId: string) => void
 
   addVolume: () => void
   renameVolume: (volumeId: string, title: string) => void
@@ -111,6 +121,14 @@ interface AppState {
   toggleOutline: (id: string) => void
   setAllOutlineCollapsed: (collapsed: boolean) => void
 
+  pushVersion: (chapterId: string, label: string) => ChapterVersion | null
+  restoreVersion: (versionId: string) => boolean
+  deleteVersion: (versionId: string) => void
+
+  addInspiration: (title: string, content: string, tags?: string[]) => InspirationNote | null
+  updateInspiration: (id: string, patch: Partial<Pick<InspirationNote, 'title' | 'content' | 'tags' | 'pinned'>>) => void
+  removeInspiration: (id: string) => void
+
   toggleFavorite: (n: GeneratedName) => void
   rollNames: (category: NameCategoryId | string, subCategory?: string, gender?: 'm' | 'f' | 'n', count?: number) => GeneratedName[]
 }
@@ -125,6 +143,8 @@ function serialize(s: AppState): MobileProjectData {
     relations: s.relations,
     outlines: s.outlines.map(({ children: _children, ...n }) => n as OutlineNode),
     sessions: [],
+    history: s.history,
+    inspirations: s.inspirations,
     presets: s.presets,
     favoriteNames: s.favoriteNames,
     currentBookId: s.currentBookId,
@@ -158,6 +178,8 @@ export const useProject = create<AppState>((set, get) => {
     characters: [],
     relations: [],
     outlines: [],
+    history: [],
+    inspirations: [],
     presets: mergePresets(),
     favoriteNames: [],
     currentBookId: '',
@@ -179,6 +201,8 @@ export const useProject = create<AppState>((set, get) => {
             characters: d.characters ?? [],
             relations: d.relations ?? [],
             outlines: (d.outlines ?? []).map((n) => ({ ...n, children: [] })),
+            history: d.history ?? [],
+            inspirations: d.inspirations ?? [],
             presets: mergePresets(d.presets),
             favoriteNames: d.favoriteNames ?? [],
             currentBookId: fixed.currentBookId,
@@ -199,6 +223,8 @@ export const useProject = create<AppState>((set, get) => {
         characters: [],
         relations: [],
         outlines: [],
+        history: [],
+        inspirations: [],
         presets: mergePresets(),
         favoriteNames: [],
         currentBookId: book.id,
@@ -236,6 +262,88 @@ export const useProject = create<AppState>((set, get) => {
       }
     },
 
+    addBook(title, author = '作者', targetWords) {
+      const t = title.trim()
+      if (!t) return null
+      const id = uid('b')
+      const now = Date.now()
+      const v: Volume = { id: uid('v'), bookId: id, title: '第一卷', order: 0, chapters: [] }
+      const c = makeChapter('第一章', v.id, 0)
+      v.chapters.push(c)
+      const target = Number(targetWords) > 0 ? Math.floor(Number(targetWords)) : undefined
+      const book: Book = {
+        id,
+        title: t,
+        author: author.trim() || '作者',
+        createdAt: now,
+        updatedAt: now,
+        volumes: [v],
+        lastChapterId: c.id,
+        ...(target ? { targetWords: target } : {}),
+      }
+      afterChange({ books: [...get().books, book], currentBookId: id, currentChapterId: c.id })
+      return book
+    },
+
+    updateBook(bookId, patch) {
+      const s = get()
+      const now = Date.now()
+      const books = s.books.map((b) => {
+        if (b.id !== bookId) return b
+        const next: Book = { ...b, updatedAt: now }
+        if (patch.title !== undefined) next.title = patch.title.trim() || b.title
+        if (patch.author !== undefined) next.author = patch.author.trim()
+        if (patch.targetWords !== undefined) {
+          const n = Math.floor(Number(patch.targetWords))
+          if (n > 0) next.targetWords = n
+          else delete next.targetWords
+        }
+        return next
+      })
+      afterChange({ books })
+    },
+
+    deleteBook(bookId) {
+      const s = get()
+      if (s.books.length <= 1) return false
+      const books = s.books.filter((b) => b.id !== bookId)
+      if (books.length === s.books.length) return false
+      const patch: Partial<AppState> = {
+        books,
+        characters: s.characters.filter((x) => x.bookId !== bookId),
+        relations: s.relations.filter((x) => x.bookId !== bookId),
+        outlines: s.outlines.filter((x) => x.bookId !== bookId),
+        history: s.history.filter((x) => x.bookId !== bookId),
+        inspirations: s.inspirations.filter((x) => x.bookId !== bookId),
+      }
+      if (s.currentBookId === bookId) {
+        const nb = books[0]
+        patch.currentBookId = nb.id
+        patch.currentChapterId = nb.volumes.flatMap((v) => v.chapters)[0]?.id ?? ''
+      }
+      afterChange(patch)
+      return true
+    },
+
+    selectBook(bookId) {
+      const s = get()
+      const b = s.books.find((x) => x.id === bookId)
+      if (!b) return
+      const chapters = b.volumes.flatMap((v) => v.chapters)
+      const preferred = b.lastChapterId && chapters.some((c) => c.id === b.lastChapterId) ? b.lastChapterId : chapters[0]?.id
+      afterChange({ currentBookId: b.id, currentChapterId: preferred ?? '' })
+    },
+
+    selectChapter(chapterId) {
+      const s = get()
+      const book = s.books.find((b) => b.id === s.currentBookId)
+      if (!book) return
+      const exists = book.volumes.some((v) => v.chapters.some((c) => c.id === chapterId))
+      if (!exists) return
+      const books = s.books.map((b) => (b.id === book.id ? { ...b, lastChapterId: chapterId } : b))
+      afterChange({ books, currentChapterId: chapterId })
+    },
+
     addVolume() {
       const s = get()
       const book = s.books.find((b) => b.id === s.currentBookId)
@@ -265,7 +373,7 @@ export const useProject = create<AppState>((set, get) => {
       const c = makeChapter(`第${vol.chapters.length + 1}章`, vol.id, vol.chapters.length)
       const books = s.books.map((b) =>
         b.id === book.id
-          ? { ...b, volumes: b.volumes.map((v) => (v.id === volumeId ? { ...v, chapters: [...v.chapters, c] } : v)) }
+          ? { ...b, lastChapterId: c.id, volumes: b.volumes.map((v) => (v.id === volumeId ? { ...v, chapters: [...v.chapters, c] } : v)) }
           : b
       )
       afterChange({ books, currentChapterId: c.id })
@@ -352,6 +460,8 @@ export const useProject = create<AppState>((set, get) => {
         blankBetweenParagraphs: useBlank,
         trimTrailingSpace: true,
       })
+      if (content === chapter.content) return
+      get().pushVersion(chapter.id, '排版前快照')
       get().updateContent(content)
     },
 
@@ -454,7 +564,127 @@ export const useProject = create<AppState>((set, get) => {
 
     setAllOutlineCollapsed(collapsed) {
       const s = get()
-      afterChange({ outlines: s.outlines.map((n) => ({ ...n, collapsed })) })
+      afterChange({
+        outlines: s.outlines.map((n) => (n.bookId === s.currentBookId ? { ...n, collapsed } : n)),
+      })
+    },
+
+    pushVersion(chapterId, label) {
+      const s = get()
+      if (!chapterId) return null
+      let book: Book | undefined
+      let chapter: Chapter | undefined
+      for (const b of s.books) {
+        for (const v of b.volumes) {
+          const c = v.chapters.find((x) => x.id === chapterId)
+          if (c) {
+            book = b
+            chapter = c
+            break
+          }
+        }
+        if (book) break
+      }
+      if (!book || !chapter) return null
+      const content = chapter.content ?? ''
+      if (!content.trim()) return null
+      const mine = s.history.filter((h) => h.chapterId === chapterId)
+      const latest = mine[mine.length - 1]
+      if (latest && latest.content === content) return null
+      const version: ChapterVersion = {
+        id: uid('h'),
+        chapterId,
+        bookId: book.id,
+        content,
+        createdAt: Date.now(),
+        label: label || '手动快照',
+        words: countChineseWords(content),
+      }
+      let history = [...s.history, version]
+      const sameChapter = history.filter((h) => h.chapterId === chapterId)
+      const excess = sameChapter.length - 50
+      if (excess > 0) {
+        const drop = new Set(sameChapter.slice(0, excess).map((h) => h.id))
+        history = history.filter((h) => !drop.has(h.id))
+      }
+      afterChange({ history })
+      return version
+    },
+
+    restoreVersion(versionId) {
+      const s = get()
+      const version = s.history.find((h) => h.id === versionId)
+      if (!version) return false
+      const book = s.books.find((b) => b.id === version.bookId)
+      const chapter = book?.volumes.flatMap((v) => v.chapters).find((c) => c.id === version.chapterId)
+      if (!book || !chapter) return false
+      // 恢复前自动保存当前版本，方便反悔
+      get().pushVersion(version.chapterId, '恢复前快照')
+      const now = Date.now()
+      const books = get().books.map((b) =>
+        b.id !== version.bookId
+          ? b
+          : {
+              ...b,
+              updatedAt: now,
+              volumes: b.volumes.map((v) => ({
+                ...v,
+                chapters: v.chapters.map((c) =>
+                  c.id === version.chapterId
+                    ? { ...c, content: version.content, updatedAt: now, rev: c.rev + 1, hash: contentHash(version.content) }
+                    : c
+                ),
+              })),
+            }
+      )
+      afterChange({ books })
+      return true
+    },
+
+    deleteVersion(versionId) {
+      const s = get()
+      afterChange({ history: s.history.filter((h) => h.id !== versionId) })
+    },
+
+    addInspiration(title, content, tags = []) {
+      const s = get()
+      if (!s.currentBookId) return null
+      const body = content.trim()
+      const head = title.trim()
+      if (!body && !head) return null
+      const now = Date.now()
+      const note: InspirationNote = {
+        id: uid('n'),
+        bookId: s.currentBookId,
+        title: head,
+        content: body,
+        tags: normalizeTags(tags),
+        pinned: false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      afterChange({ inspirations: [note, ...s.inspirations] })
+      return note
+    },
+
+    updateInspiration(id, patch) {
+      const s = get()
+      const now = Date.now()
+      const inspirations = s.inspirations.map((n) => {
+        if (n.id !== id) return n
+        const next: InspirationNote = { ...n, updatedAt: now }
+        if (patch.title !== undefined) next.title = patch.title.trim()
+        if (patch.content !== undefined) next.content = patch.content.trim()
+        if (patch.tags !== undefined) next.tags = normalizeTags(patch.tags)
+        if (patch.pinned !== undefined) next.pinned = patch.pinned
+        return next
+      })
+      afterChange({ inspirations })
+    },
+
+    removeInspiration(id) {
+      const s = get()
+      afterChange({ inspirations: s.inspirations.filter((n) => n.id !== id) })
     },
 
     toggleFavorite(n) {
@@ -470,6 +700,17 @@ export const useProject = create<AppState>((set, get) => {
     },
   }
 })
+
+function normalizeTags(raw: string[] | string): string[] {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(/[,，、;；\s#]+/)
+  const out: string[] = []
+  for (const t of list) {
+    const v = String(t).trim().replace(/^#+/, '')
+    if (v && !out.includes(v) && v.length <= 20) out.push(v)
+    if (out.length >= 10) break
+  }
+  return out
+}
 
 /** 导出当前书名/章节/字数的常用选择器（纯函数，供各页面复用）。 */
 export function selectCurrentBook(s: Pick<AppState, 'books' | 'currentBookId'>): Book | null {

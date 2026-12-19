@@ -1,5 +1,5 @@
 /** 人物页：人物卡片（含角色重要性）+ 关系图与关系管理。 */
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   Alert,
   Pressable,
@@ -29,8 +29,17 @@ const RELATION_KINDS: CharacterRelation['kind'][] = ['亲属', '师徒', '盟友
 const GENDERS: Array<NonNullable<Character['gender']>> = ['男', '女', '未知']
 
 export function CharacterScreen() {
-  const characters = useProject((s) => s.characters)
-  const relations = useProject((s) => s.relations)
+  const currentBookId = useProject((s) => s.currentBookId)
+  const allCharacters = useProject((s) => s.characters)
+  const allRelations = useProject((s) => s.relations)
+  const characters = useMemo(
+    () => allCharacters.filter((c) => c.bookId === currentBookId),
+    [allCharacters, currentBookId]
+  )
+  const relations = useMemo(
+    () => allRelations.filter((r) => r.bookId === currentBookId),
+    [allRelations, currentBookId]
+  )
   const addCharacter = useProject((s) => s.addCharacter)
   const updateCharacter = useProject((s) => s.updateCharacter)
   const removeCharacter = useProject((s) => s.removeCharacter)
@@ -51,6 +60,12 @@ export function CharacterScreen() {
   const { width } = useWindowDimensions()
   const graphW = Math.max(280, width - spacing.md * 2)
   const graphH = 400
+
+  useEffect(() => {
+    setExpandedId('')
+    setSelectedChar('')
+    setRelOpen(false)
+  }, [currentBookId])
 
   const sorted = useMemo(() => sortCharactersByImportance(characters), [characters])
   const layout = useMemo(
