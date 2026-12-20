@@ -32,7 +32,7 @@ function fmtDateTime(ts: number) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
+export function WritingScreen() {
   const books = useProject((s) => s.books)
   const currentBookId = useProject((s) => s.currentBookId)
   const currentChapterId = useProject((s) => s.currentChapterId)
@@ -81,6 +81,8 @@ export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
   const [kbHeight, setKbHeight] = useState(0)
   const kbHeightRef = useRef(0)
   kbHeightRef.current = kbHeight
+  // 键盘收起时正文可视区高度基准：用于区分系统已压缩窗口（adjustResize）与键盘覆盖窗口（覆盖式），只计算真正被键盘遮住的高度
+  const baseBoxHRef = useRef(0)
   const scrollYRef = useRef(0)
   const selectionRef = useRef({ start: 0, end: 0 })
   const pressStartRef = useRef({ x: 0, y: 0 })
@@ -216,6 +218,7 @@ export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
   function onEditorLayout(e: LayoutChangeEvent) {
     const w = Math.round(e.nativeEvent.layout.width)
     const h = Math.round(e.nativeEvent.layout.height)
+    if (kbHeightRef.current === 0 && h > 0) baseBoxHRef.current = h
     setEditorViewport((v) => (v.w === w && v.h === h ? v : { w, h }))
   }
 
@@ -292,6 +295,12 @@ export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
     else tapPendingRef.current = { x: pageX, y: pageY }
   }
 
+  // 键盘被覆盖式弹出（全面屏 / 未压缩窗口）时，正文区尺寸不变、底部被键盘盖住；计算被遮住的高度让正文内容自己滚到键盘上方
+  const kbOverlap =
+    kbHeight > 0
+      ? Math.max(0, kbHeight - Math.max(0, baseBoxHRef.current - editorViewport.h))
+      : 0
+
   // 估算光标所在位置距正文内容顶部的高度（按中英文宽度与换行逐字累加，用于自动滚动）
   function estimateCaretTop(content: string, index: number) {
     const usableW = Math.max(80, editorViewport.w - 2 - spacing.md * 2)
@@ -320,7 +329,8 @@ export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
   // 让光标所在行保持可见：靠下时滚到距视口底部约两行处，靠上时滚到顶部留一点边距
   function ensureCaretVisible(animated = true) {
     if (!editingRef.current) return
-    const viewH = editorViewport.h
+    // 只用键盘上方真正可见的高度：覆盖式键盘遮住的底部不算可视区，避免刚滚完就又被键盘挡住
+    const viewH = editorViewport.h - kbOverlap
     if (viewH <= 0) return
     const content = chapter?.content ?? ''
     const caretY = estimateCaretTop(content, selectionRef.current.start)
@@ -421,13 +431,13 @@ export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
   const fontSize = Math.max(15, Math.round((preset?.fontSize ?? 24) * 0.72))
   const lineHeight = Math.round(fontSize * (preset?.lineSpacing ?? 1.5))
   const minEditorH = Math.max(140, editorViewport.h - 2)
-  // 编辑态在正文底部预留约半个视口高度的空白：最后几行也能滚到键盘上方舒适位置，而不是贴着键盘底边
-  const editBottomPad = editing ? Math.min(240, Math.max(96, Math.round((editorViewport.h || 360) * 0.45))) : spacing.md
+  // 编辑态在正文底部预留空白：键盘遮住的高度 + 约三行余量，最后几行也能滚到键盘上方舒适位置（文本框本身位置尺寸不变）
+  const editBottomPad = editing ? Math.round(kbOverlap + lineHeight * 3.2 + spacing.md) : spacing.md
   // Android 端输入框在 ScrollView 内自然撑高；iOS / Web 用内容高度撑开（不额外加偏置，避免 Web 上 scrollHeight 反馈循环）
   const editorHeightStyle = Platform.OS === 'android' ? null : { height: Math.max(minEditorH, editorContentH) }
 
   return (
-    <View style={[styles.root, keyboardLift > 0 && { paddingBottom: keyboardLift }]}>
+    <View style={styles.root}>
       <View style={styles.header}>
         <Pressable style={{ flex: 1, marginRight: 6 }} onPress={() => setShelfOpen(true)} accessibilityLabel="切换书籍">
           <Text style={styles.bookTitle} numberOfLines={1}>
