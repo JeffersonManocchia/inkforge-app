@@ -30,6 +30,7 @@ const modules = [
   'stats/counter',
   'stats/forecast',
   'sensitive',
+  'pinyin',
   'proofread',
   'sync/adapter',
 ]

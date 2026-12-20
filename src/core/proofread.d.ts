@@ -5,8 +5,8 @@
  * 覆盖范围说明：
  * - 常见错别字采用「错误写法 → 正确写法」的保守词表（只收几乎总是写错的词/成语）。
  * - 人物名误写按人物卡姓名（含别名）逐字比对：仅当同长度候选词与某个姓名
- *   恰好相差 1 个字，且该字属于常见形近 / 同音混淆组时才提示，避免大量误报。
- *   词表覆盖常见姓名用字，未收录的生僻字对不会提示（可继续扩充 CONFUSION_GROUPS）。
+ *   恰好相差 1 个字，且差异字同音（忽略声调，含多音字）或属于常见形近混淆组时才提示，
+ *   避免大量误报。拼音表见 pinyin.ts（pinyin-pro 生成，覆盖 CJK 基本区）。
  */
 export type ProofKind = 'typo' | 'character';
 export interface ProofHit {
@@ -37,7 +37,7 @@ export declare const COMMON_TYPOS: CommonTypoEntry[];
  * 组内忽略顺序、对称判定；用于人物名「只差一字」误写检测。
  */
 export declare const CONFUSION_GROUPS: string[];
-/** 两个字是否属于同一组常见形近/同音混淆字。 */
+/** 两个字是否构成疑似误写：同组形近字，或同音字（忽略声调，多音字任一读音相同即可）。 */
 export declare function areConfusable(a: string, b: string): boolean;
 /** 扫描正文中的常见错别字（词表匹配，返回所有出现位置）。 */
 export declare function findCommonTypos(text: string, dict?: CommonTypoEntry[]): ProofHit[];
