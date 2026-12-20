@@ -2,7 +2,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Keyboard,
-  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -70,14 +69,21 @@ export function WritingScreen() {
   const [replaceText, setReplaceText] = useState('')
   const [chapterBase, setChapterBase] = useState(0)
 
-  // 编辑态：false 时输入框只读，拖动只滚动正文、不会误触聚焦；点击正文才进入编辑并拉起键盘
+  // 编辑态：false 时输入框只读，滑动交给外层 ScrollView（不拦手势、不误触聚焦）；点击正文才进入编辑并拉起键盘
   const [editing, setEditing] = useState(false)
   const editingRef = useRef(false)
   const editorInputRef = useRef<TextInputInstance>(null)
   const editorScrollRef = useRef<ScrollViewInstance>(null)
   const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const caretTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [editorViewport, setEditorViewport] = useState({ w: 0, h: 0 })
   const [editorContentH, setEditorContentH] = useState(0)
+  const [kbHeight, setKbHeight] = useState(0)
+  const kbHeightRef = useRef(0)
+  kbHeightRef.current = kbHeight
+  const scrollYRef = useRef(0)
+  const selectionRef = useRef({ start: 0, end: 0 })
+  const pressStartRef = useRef({ x: 0, y: 0 })
 
   const chapterWords = countChineseWords(chapter?.content ?? '')
   const totalWords = useMemo(() => {
@@ -99,12 +105,50 @@ export function WritingScreen() {
       clearTimeout(focusTimer.current)
       focusTimer.current = null
     }
+    if (caretTimer.current) {
+      clearTimeout(caretTimer.current)
+      caretTimer.current = null
+    }
     setEditorContentH(0)
+    scrollYRef.current = 0
+    selectionRef.current = { start: 0, end: 0 }
     editorInputRef.current?.blur()
     editorScrollRef.current?.scrollTo({ y: 0, animated: false })
     // 仅切换章节时重置本次字数基线
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentChapterId])
+
+  // 记录键盘高度，并在键盘弹出 / 收起时更新
+  useEffect(() => {
+    const showEvt = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow'
+    const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide'
+    const s1 = Keyboard.addListener(showEvt, (e) => {
+      const h = Math.round(e?.endCoordinates?.height ?? 0)
+      kbHeightRef.current = h
+      setKbHeight(h)
+      if (editingRef.current) scheduleEnsureCaret(true, 320)
+    })
+    const s2 = Keyboard.addListener(hideEvt, () => {
+      kbHeightRef.current = 0
+      setKbHeight(0)
+    })
+    return () => {
+      s1.remove()
+      s2.remove()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 键盘弹出或正文可视区被键盘压缩后，把光标所在行滚到键盘上方
+  useEffect(() => {
+    if (!editing || kbHeight <= 0) return
+    const t1 = setTimeout(() => ensureCaretRef.current?.(true), 80)
+    const t2 = setTimeout(() => ensureCaretRef.current?.(true), 380)
+    return () => {
+      clearTimeout(t1)
+      clearTimeout(t2)
+    }
+  }, [editing, kbHeight, editorViewport.h])
 
   // 键盘收起（返回键 / 拖动收起 / 其他输入框切换）时退出编辑态，避免半编辑态下拖动又移动光标
   useEffect(() => {
@@ -113,6 +157,10 @@ export function WritingScreen() {
       if (!editingRef.current) return
       editingRef.current = false
       setEditing(false)
+      if (focusTimer.current) {
+        clearTimeout(focusTimer.current)
+        focusTimer.current = null
+      }
       editorInputRef.current?.blur()
     })
     return () => sub.remove()
@@ -121,6 +169,7 @@ export function WritingScreen() {
   useEffect(
     () => () => {
       if (focusTimer.current) clearTimeout(focusTimer.current)
+      if (caretTimer.current) clearTimeout(caretTimer.current)
     },
     []
   )
@@ -152,24 +201,45 @@ export function WritingScreen() {
     if (focusTimer.current) clearTimeout(focusTimer.current)
     editingRef.current = true
     setEditing(true)
+    if (index != null) selectionRef.current = { start: index, end: index }
     // 先切到可编辑状态再聚焦（Android 需要等 editable 生效后才会弹出键盘）
+    const tryFocus = () => {
+      if (!editingRef.current) return
+      const input = editorInputRef.current
+      if (!input) return
+      input.focus()
+      if (index != null && Platform.OS !== 'web') {
+        try {
+          ;(input as unknown as { setNativeProps?: (p: Record<string, unknown>) => void }).setNativeProps?.({
+            selection: { start: index, end: index },
+          })
+        } catch {
+          // 光标落点只是按行高估算的近似值，失败时退回默认落点
+        }
+      }
+    }
     focusTimer.current = setTimeout(
       () => {
-        const input = editorInputRef.current
-        if (!input) return
-        input.focus()
-        if (index != null && Platform.OS !== 'web') {
-          try {
-            ;(input as unknown as { setNativeProps?: (p: Record<string, unknown>) => void }).setNativeProps?.({
-              selection: { start: index, end: index },
-            })
-          } catch {
-            // 光标落点只是按行高估算的近似值，失败时退回默认落点
-          }
-        }
+        tryFocus()
+        if (Platform.OS === 'web') return
+        // 首次 focus 偶发未生效时补一次（已聚焦时 focus 为空操作，不会改动光标）
+        focusTimer.current = setTimeout(() => {
+          if (editingRef.current) editorInputRef.current?.focus()
+        }, 180)
       },
-      Platform.OS === 'web' ? 0 : 80
+      Platform.OS === 'web' ? 0 : 60
     )
+  }
+
+  function finishEdit() {
+    if (focusTimer.current) {
+      clearTimeout(focusTimer.current)
+      focusTimer.current = null
+    }
+    editingRef.current = false
+    setEditing(false)
+    editorInputRef.current?.blur()
+    Keyboard.dismiss()
   }
 
   function onEditorTapAt(locX: number, locY: number) {
@@ -189,33 +259,62 @@ export function WritingScreen() {
     enterEdit(index)
   }
 
-  // 浏览态覆盖层：自己判断「轻点」还是「滑动」——位移超过阈值（或 ScrollView 接管滚动）就不进入编辑，
-  // 避免在正文里滑动阅读时误触聚焦、光标跟着手指跳。
-  const tapStartRef = useRef({ locX: 0, locY: 0, t: 0 })
-  const onEditorTapRef = useRef(onEditorTapAt)
-  onEditorTapRef.current = onEditorTapAt
-  const overlayPan = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponderCapture: () => false,
-      onPanResponderTerminationRequest: () => true,
-      onPanResponderGrant: (e) => {
-        tapStartRef.current = {
-          locX: Number(e.nativeEvent.locationX ?? 0),
-          locY: Number(e.nativeEvent.locationY ?? 0),
-          t: Date.now(),
-        }
-      },
-      onPanResponderRelease: (_e, g) => {
-        const moved = Math.hypot(g.dx, g.dy)
-        const held = Date.now() - tapStartRef.current.t
-        if (moved <= 10 && held <= 700) {
-          onEditorTapRef.current(tapStartRef.current.locX, tapStartRef.current.locY)
-        }
-      },
-    })
-  ).current
+  // 估算光标所在位置距正文内容顶部的高度（按中英文宽度与换行逐字累加，用于自动滚动）
+  function estimateCaretTop(content: string, index: number) {
+    const usableW = Math.max(80, editorViewport.w - 2 - spacing.md * 2)
+    const asciiW = Math.max(6, fontSize * 0.56)
+    const cjkW = Math.max(12, fontSize)
+    let y = 0
+    let x = 0
+    const end = Math.max(0, Math.min(content.length, index))
+    for (let i = 0; i < end; i++) {
+      const ch = content[i]
+      if (ch === '\n') {
+        y += lineHeight
+        x = 0
+        continue
+      }
+      const w = ch.charCodeAt(0) > 0x2e7f ? cjkW : asciiW
+      if (x + w > usableW) {
+        y += lineHeight
+        x = 0
+      }
+      x += w
+    }
+    return spacing.md + y
+  }
+
+  // 让光标所在行保持可见：靠下时滚到距视口底部约两行处，靠上时滚到顶部留一点边距
+  function ensureCaretVisible(animated = true) {
+    if (!editingRef.current) return
+    const viewH = editorViewport.h
+    if (viewH <= 0) return
+    const content = chapter?.content ?? ''
+    const caretY = estimateCaretTop(content, selectionRef.current.start)
+    const lineH = Math.max(14, lineHeight)
+    const topPad = lineH
+    const bottomPad = lineH * 2.2
+    const y = scrollYRef.current
+    let target: number | null = null
+    if (caretY + lineH > y + viewH - bottomPad) {
+      target = caretY + lineH - viewH + bottomPad
+    } else if (caretY < y + topPad) {
+      target = caretY - topPad
+    }
+    if (target != null) {
+      editorScrollRef.current?.scrollTo({ y: Math.max(0, Math.round(target)), animated })
+    }
+  }
+  const ensureCaretRef = useRef(ensureCaretVisible)
+  ensureCaretRef.current = ensureCaretVisible
+
+  function scheduleEnsureCaret(animated = true, delay = 40) {
+    if (caretTimer.current) clearTimeout(caretTimer.current)
+    caretTimer.current = setTimeout(() => {
+      caretTimer.current = null
+      ensureCaretRef.current(animated)
+    }, delay)
+  }
 
   function onEditorBlur() {
     if (!editingRef.current) return
@@ -293,6 +392,8 @@ export function WritingScreen() {
   const fontSize = Math.max(15, Math.round((preset?.fontSize ?? 24) * 0.72))
   const lineHeight = Math.round(fontSize * (preset?.lineSpacing ?? 1.5))
   const minEditorH = Math.max(140, editorViewport.h - 2)
+  // 编辑态在正文底部预留约半个视口高度的空白：最后几行也能滚到键盘上方舒适位置，而不是贴着键盘底边
+  const editBottomPad = editing ? Math.min(240, Math.max(96, Math.round((editorViewport.h || 360) * 0.45))) : spacing.md
   // Android 端输入框在 ScrollView 内自然撑高；iOS / Web 用内容高度撑开（不额外加偏置，避免 Web 上 scrollHeight 反馈循环）
   const editorHeightStyle = Platform.OS === 'android' ? null : { height: Math.max(minEditorH, editorContentH) }
 
@@ -345,6 +446,10 @@ export function WritingScreen() {
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           onScrollBeginDrag={onEditorScrollBeginDrag}
+          onScroll={(e) => {
+            scrollYRef.current = e.nativeEvent.contentOffset.y
+          }}
+          scrollEventThrottle={32}
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.editorWrap}>
@@ -352,7 +457,7 @@ export function WritingScreen() {
               ref={editorInputRef}
               style={[
                 styles.editorInput,
-                { fontSize, lineHeight, minHeight: minEditorH },
+                { fontSize, lineHeight, minHeight: minEditorH, paddingBottom: editBottomPad },
                 editorHeightStyle,
               ]}
               multiline
@@ -361,6 +466,10 @@ export function WritingScreen() {
               value={chapter?.content ?? ''}
               onChangeText={updateContent}
               onContentSizeChange={onEditorContentSize}
+              onSelectionChange={(e) => {
+                selectionRef.current = e.nativeEvent.selection
+                if (editingRef.current && kbHeightRef.current > 0) scheduleEnsureCaret(true, 30)
+              }}
               onBlur={onEditorBlur}
               placeholder="在这里开始码字……"
               placeholderTextColor="#b3aa9b"
@@ -371,9 +480,19 @@ export function WritingScreen() {
               underlineColorAndroid="transparent"
             />
             {!editing ? (
-              <View
-                {...overlayPan.panHandlers}
+              // 浏览态：普通 Pressable 覆盖层不拦截 ScrollView 手势，滑动只滚动、不聚焦；轻点才进入编辑
+              <Pressable
                 style={StyleSheet.absoluteFill}
+                onPressIn={(e) => {
+                  pressStartRef.current = { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY }
+                }}
+                onPress={(e) => {
+                  const moved =
+                    Math.abs(e.nativeEvent.pageX - pressStartRef.current.x) +
+                    Math.abs(e.nativeEvent.pageY - pressStartRef.current.y)
+                  if (moved > 10) return
+                  onEditorTapAt(e.nativeEvent.locationX, e.nativeEvent.locationY)
+                }}
                 accessibilityLabel="正文区，点击开始编辑"
               />
             ) : null}
@@ -385,7 +504,13 @@ export function WritingScreen() {
         <Text style={styles.footerText}>
           本章 {chapterWords} · 本次 {Math.max(0, chapterWords - chapterBase)} · 全书 {totalWords} 字
         </Text>
-        <Text style={[styles.footerText, saveState === 'error' && { color: colors.danger }]}>{saveText}</Text>
+        {editing ? (
+          <Pressable onPress={finishEdit} hitSlop={10} accessibilityLabel="完成编辑">
+            <Text style={styles.footerDone}>完成编辑</Text>
+          </Pressable>
+        ) : (
+          <Text style={[styles.footerText, saveState === 'error' && { color: colors.danger }]}>{saveText}</Text>
+        )}
       </View>
 
       {/* 目录：右侧滑出抽屉 */}
@@ -570,6 +695,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel,
   },
   footerText: { fontSize: 11, color: colors.textDim },
+  footerDone: { fontSize: 12, color: colors.accent, fontWeight: '600' },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
   rowEnd: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 10 },
   dim: { fontSize: 12, color: colors.textDim },
