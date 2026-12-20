@@ -93,6 +93,41 @@ export function WritingScreen() {
   const [selOverride, setSelOverrideState] = useState<{ start: number; end: number } | null>(null)
   const selOverrideRef = useRef<{ start: number; end: number } | null>(null)
   const selTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 原生端点击进入编辑时希望落下的光标位置：聚焦后再用 TextInput 实例的 setSelection 写一次，避免系统沿用上次光标（底部）
+  const targetSelRef = useRef<{ index: number; at: number } | null>(null)
+  const selApplyTimers = useRef<Array<ReturnType<typeof setTimeout>>>([])
+
+  function clearTargetSel() {
+    targetSelRef.current = null
+    selApplyTimers.current.forEach((t) => clearTimeout(t))
+    selApplyTimers.current = []
+  }
+
+  function applyNativeSelection() {
+    const target = targetSelRef.current
+    if (!target || !editingRef.current || Platform.OS === 'web') return
+    const len = chapter?.content?.length ?? 0
+    const pos = Math.max(0, Math.min(len, target.index))
+    try {
+      editorInputRef.current?.setSelection(pos, pos)
+    } catch {
+      // 少数环境实例不支持时退回受控 selection
+    }
+  }
+
+  // 聚焦后立即写入光标位置，并在键盘/焦点稳定前补写两次（聚焦/弹出键盘可能重置选区）
+  function applyNativeSelectionWithRetry() {
+    applyNativeSelection()
+    selApplyTimers.current.forEach((t) => clearTimeout(t))
+    selApplyTimers.current = [
+      setTimeout(() => {
+        if (Date.now() - (targetSelRef.current?.at ?? 0) < 1600) applyNativeSelection()
+      }, 90),
+      setTimeout(() => {
+        if (Date.now() - (targetSelRef.current?.at ?? 0) < 1600) applyNativeSelection()
+      }, 240),
+    ]
+  }
 
   function setSelOverride(v: { start: number; end: number } | null) {
     selOverrideRef.current = v
@@ -131,6 +166,7 @@ export function WritingScreen() {
       clearTimeout(caretTimer.current)
       caretTimer.current = null
     }
+    clearTargetSel()
     clearSelOverride()
     setEditorContentH(0)
     scrollYRef.current = 0
@@ -195,6 +231,7 @@ export function WritingScreen() {
       if (focusTimer.current) clearTimeout(focusTimer.current)
       if (caretTimer.current) clearTimeout(caretTimer.current)
       if (selTimer.current) clearTimeout(selTimer.current)
+      selApplyTimers.current.forEach((t) => clearTimeout(t))
     },
     []
   )
@@ -229,16 +266,25 @@ export function WritingScreen() {
     setEditing(true)
     if (index != null) {
       selectionRef.current = { start: index, end: index }
-      // 受控 selection 把光标放到点击位置附近；首次 selectionChange 或 600ms 后交回原生控制
-      setSelOverride({ start: index, end: index })
-      if (selTimer.current) clearTimeout(selTimer.current)
-      selTimer.current = setTimeout(() => {
-        selTimer.current = null
-        if (selOverrideRef.current) {
-          selOverrideRef.current = null
-          setSelOverrideState(null)
-        }
-      }, 600)
+      if (Platform.OS === 'web') {
+        // Web 端用受控 selection 落光标，首次 selectionChange 或 600ms 后交回控制
+        targetSelRef.current = null
+        setSelOverride({ start: index, end: index })
+        if (selTimer.current) clearTimeout(selTimer.current)
+        selTimer.current = setTimeout(() => {
+          selTimer.current = null
+          if (selOverrideRef.current) {
+            selOverrideRef.current = null
+            setSelOverrideState(null)
+          }
+        }, 600)
+      } else {
+        // 原生端记录目标位置，聚焦后由 TextInput.setSelection 写入（不锁受控 selection，避免影响后续输入与手动移动光标）
+        targetSelRef.current = { index, at: Date.now() }
+        clearSelOverride()
+      }
+    } else {
+      clearTargetSel()
     }
     // 先切到可编辑状态再聚焦（Android 需要等 editable 生效后才会弹出键盘）
     focusTimer.current = setTimeout(
@@ -246,9 +292,12 @@ export function WritingScreen() {
         if (!editingRef.current) return
         editorInputRef.current?.focus()
         if (Platform.OS === 'web') return
+        if (index != null) applyNativeSelectionWithRetry()
         // 首次 focus 偶发未生效时补一次（已聚焦时 focus 为空操作，不会改动光标）
         focusTimer.current = setTimeout(() => {
-          if (editingRef.current) editorInputRef.current?.focus()
+          if (!editingRef.current) return
+          editorInputRef.current?.focus()
+          if (index != null) applyNativeSelection()
         }, 180)
       },
       Platform.OS === 'web' ? 0 : 60
@@ -260,6 +309,7 @@ export function WritingScreen() {
       clearTimeout(focusTimer.current)
       focusTimer.current = null
     }
+    clearTargetSel()
     clearSelOverride()
     editingRef.current = false
     setEditing(false)
@@ -267,21 +317,64 @@ export function WritingScreen() {
     Keyboard.dismiss()
   }
 
+  // 按点击位置推算字符下标：逐字模拟换行与折行（真实处理短段落换行，避免按「每行固定字数 × 行号」估算时段落越多偏差越大、落到文末）
+  function indexAtTap(content: string, locX: number, locY: number) {
+    if (content.length === 0 || editorViewport.w <= 0) return null
+    const usableW = Math.max(80, editorViewport.w - 2 - spacing.md * 2)
+    const asciiW = Math.max(6, fontSize * 0.56)
+    const cjkW = Math.max(12, fontSize)
+    const cw = (ch: string) => (ch.charCodeAt(0) > 0x2e7f ? cjkW : asciiW)
+    const targetLine = Math.max(0, Math.floor((locY - spacing.md) / Math.max(14, lineHeight)))
+    const relX = Math.max(0, locX - spacing.md)
+    let line = 0
+    let x = 0
+    for (let i = 0; i <= content.length; i++) {
+      if (line === targetLine) {
+        // 走到点击所在行：在该行字符边界里挑离手指最近的位置
+        let j = i
+        let cx = x
+        let best = i
+        let bestD = Math.abs(cx - relX)
+        while (j < content.length) {
+          const ch = content[j]
+          if (ch === '\n') {
+            return Math.abs(cx - relX) < bestD ? j : best
+          }
+          const nx = cx + cw(ch)
+          if (nx > usableW) {
+            // 该字折到下一行，当前行到此为止
+            return best
+          }
+          cx = nx
+          j++
+          const d = Math.abs(cx - relX)
+          if (d < bestD) {
+            bestD = d
+            best = j
+          }
+        }
+        return best
+      }
+      if (i >= content.length) break
+      const ch = content[i]
+      if (ch === '\n') {
+        line++
+        x = 0
+      } else {
+        const w = cw(ch)
+        if (x + w > usableW) {
+          line++
+          x = 0
+        }
+        x += w
+      }
+    }
+    return content.length
+  }
+
   function onEditorTapAt(locX: number, locY: number) {
     if (!chapter) return
-    // 按点击位置估算光标字符下标（中文按字号等宽近似），让光标落在手指附近
-    let index: number | null = null
-    const content = chapter.content ?? ''
-    if (editorViewport.w > 0 && content.length > 0) {
-      const pad = spacing.md
-      const usableW = Math.max(40, editorViewport.w - 2 - pad * 2)
-      const charW = Math.max(12, fontSize)
-      const charsPerLine = Math.max(1, Math.floor(usableW / charW))
-      const line = Math.max(0, Math.floor((locY - pad) / Math.max(14, lineHeight)))
-      const col = Math.max(0, Math.min(charsPerLine, Math.floor((locX - pad) / charW)))
-      index = Math.max(0, Math.min(content.length, line * charsPerLine + col))
-    }
-    enterEdit(index)
+    enterEdit(indexAtTap(chapter.content ?? '', locX, locY))
   }
 
   function finishOverlayTap(pageX: number, pageY: number, locationX?: number, locationY?: number) {
@@ -359,8 +452,16 @@ export function WritingScreen() {
     }, delay)
   }
 
+  function onEditorFocus() {
+    if (Platform.OS === 'web') return
+    // 原生聚焦可能把光标恢复为上次位置：聚焦后再写一次点到位置
+    const target = targetSelRef.current
+    if (target && Date.now() - target.at < 1600) applyNativeSelectionWithRetry()
+  }
+
   function onEditorBlur() {
     if (!editingRef.current) return
+    clearTargetSel()
     clearSelOverride()
     editingRef.current = false
     setEditing(false)
@@ -483,7 +584,7 @@ export function WritingScreen() {
           style={styles.editorScroll}
           contentContainerStyle={styles.editorScrollContent}
           keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="on-drag"
+          keyboardDismissMode={Platform.OS === 'web' ? 'none' : 'on-drag'}
           onScrollBeginDrag={onEditorScrollBeginDrag}
           onScroll={(e) => {
             scrollYRef.current = e.nativeEvent.contentOffset.y
@@ -505,6 +606,7 @@ export function WritingScreen() {
               value={chapter?.content ?? ''}
               selection={selOverride ?? undefined}
               onChangeText={(t) => {
+                clearTargetSel()
                 if (selOverrideRef.current) clearSelOverride()
                 updateContent(t)
               }}
@@ -519,6 +621,7 @@ export function WritingScreen() {
                 if (editingRef.current && kbHeightRef.current > 0) scheduleEnsureCaret(true, 30)
               }}
               onBlur={onEditorBlur}
+              onFocus={onEditorFocus}
               placeholder="在这里开始码字……"
               placeholderTextColor="#b3aa9b"
               textAlignVertical="top"
