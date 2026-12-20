@@ -1,6 +1,6 @@
 /** 墨铸移动端入口：安全区、底部标签栏、启动载入与后台自动保存。 */
 import React, { useEffect, useState } from 'react'
-import { AppState, Pressable, StyleSheet, Text, View } from 'react-native'
+import { AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
 import { StatusBar } from 'expo-status-bar'
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useProject } from './src/store'
@@ -26,7 +26,20 @@ function Root() {
   const hydrate = useProject((s) => s.hydrate)
   const flush = useProject((s) => s.flush)
   const [tab, setTab] = useState<TabKey>('writing')
+  const [keyboardUp, setKeyboardUp] = useState(false)
   const insets = useSafeAreaInsets()
+
+  // 键盘弹出时隐藏底部标签栏：否则 Android 调整窗口高度会把标签栏顶到键盘上方
+  useEffect(() => {
+    const showEvt = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow'
+    const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide'
+    const s1 = Keyboard.addListener(showEvt, () => setKeyboardUp(true))
+    const s2 = Keyboard.addListener(hideEvt, () => setKeyboardUp(false))
+    return () => {
+      s1.remove()
+      s2.remove()
+    }
+  }, [])
 
   useEffect(() => {
     void hydrate()
@@ -57,17 +70,19 @@ function Root() {
         {tab === 'names' ? <NameScreen /> : null}
         {tab === 'inspiration' ? <InspirationScreen /> : null}
       </View>
-      <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
-        {TABS.map((t) => {
-          const active = tab === t.key
-          return (
-            <Pressable key={t.key} style={styles.tabItem} onPress={() => setTab(t.key)}>
-              <Text style={[styles.tabIcon, active && { color: colors.accent }]}>{t.icon}</Text>
-              <Text style={[styles.tabLabel, active && { color: colors.accent, fontWeight: '700' }]}>{t.label}</Text>
-            </Pressable>
-          )
-        })}
-      </View>
+      {!keyboardUp ? (
+        <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
+          {TABS.map((t) => {
+            const active = tab === t.key
+            return (
+              <Pressable key={t.key} style={styles.tabItem} onPress={() => setTab(t.key)}>
+                <Text style={[styles.tabIcon, active && { color: colors.accent }]}>{t.icon}</Text>
+                <Text style={[styles.tabLabel, active && { color: colors.accent, fontWeight: '700' }]}>{t.label}</Text>
+              </Pressable>
+            )
+          })}
+        </View>
+      ) : null}
     </SafeAreaView>
   )
 }

@@ -1,6 +1,8 @@
 /** 码字页：目录、编辑、排版预设、一键排版、查找替换、字数与自动保存状态。 */
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Keyboard,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -8,12 +10,16 @@ import {
   Text,
   TextInput,
   View,
+  type LayoutChangeEvent,
+  type ScrollViewInstance,
+  type TextInputInstance,
 } from 'react-native'
 import { countChineseWords, type ChapterVersion, type Volume } from '../core'
 import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn, Chip, EmptyHint, Field, SectionTitle } from '../ui'
 import { Sheet } from '../components/Sheet'
+import { SideDrawer } from '../components/SideDrawer'
 import { BookShelfSheet } from '../components/BookShelfSheet'
 import { confirmAction, notice } from '../confirm'
 
@@ -64,6 +70,15 @@ export function WritingScreen() {
   const [replaceText, setReplaceText] = useState('')
   const [chapterBase, setChapterBase] = useState(0)
 
+  // 编辑态：false 时输入框只读，拖动只滚动正文、不会误触聚焦；点击正文才进入编辑并拉起键盘
+  const [editing, setEditing] = useState(false)
+  const editingRef = useRef(false)
+  const editorInputRef = useRef<TextInputInstance>(null)
+  const editorScrollRef = useRef<ScrollViewInstance>(null)
+  const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [editorViewport, setEditorViewport] = useState({ w: 0, h: 0 })
+  const [editorContentH, setEditorContentH] = useState(0)
+
   const chapterWords = countChineseWords(chapter?.content ?? '')
   const totalWords = useMemo(() => {
     if (!book) return 0
@@ -75,9 +90,40 @@ export function WritingScreen() {
 
   useEffect(() => {
     setChapterBase(countChineseWords(chapter?.content ?? ''))
+    // 切换章节：退出编辑态、收起键盘、回到正文顶部
+    if (editingRef.current) {
+      editingRef.current = false
+      setEditing(false)
+    }
+    if (focusTimer.current) {
+      clearTimeout(focusTimer.current)
+      focusTimer.current = null
+    }
+    setEditorContentH(0)
+    editorInputRef.current?.blur()
+    editorScrollRef.current?.scrollTo({ y: 0, animated: false })
     // 仅切换章节时重置本次字数基线
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentChapterId])
+
+  // 键盘收起（返回键 / 拖动收起 / 其他输入框切换）时退出编辑态，避免半编辑态下拖动又移动光标
+  useEffect(() => {
+    const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide'
+    const sub = Keyboard.addListener(hideEvt, () => {
+      if (!editingRef.current) return
+      editingRef.current = false
+      setEditing(false)
+      editorInputRef.current?.blur()
+    })
+    return () => sub.remove()
+  }, [])
+
+  useEffect(
+    () => () => {
+      if (focusTimer.current) clearTimeout(focusTimer.current)
+    },
+    []
+  )
 
   const matchCount = findText && chapter ? chapter.content.split(findText).length - 1 : 0
 
@@ -89,6 +135,105 @@ export function WritingScreen() {
         .reverse(),
     [history, chapter?.id]
   )
+
+  const onEditorContentSize = useCallback<NonNullable<React.ComponentProps<typeof TextInput>['onContentSizeChange']>>((e) => {
+    const h = Math.ceil(e.nativeEvent.contentSize?.height ?? 0)
+    if (h > 0) setEditorContentH((v) => (v === h ? v : h))
+  }, [])
+
+  function onEditorLayout(e: LayoutChangeEvent) {
+    const w = Math.round(e.nativeEvent.layout.width)
+    const h = Math.round(e.nativeEvent.layout.height)
+    setEditorViewport((v) => (v.w === w && v.h === h ? v : { w, h }))
+  }
+
+  function enterEdit(index?: number | null) {
+    if (!chapter) return
+    if (focusTimer.current) clearTimeout(focusTimer.current)
+    editingRef.current = true
+    setEditing(true)
+    // 先切到可编辑状态再聚焦（Android 需要等 editable 生效后才会弹出键盘）
+    focusTimer.current = setTimeout(
+      () => {
+        const input = editorInputRef.current
+        if (!input) return
+        input.focus()
+        if (index != null && Platform.OS !== 'web') {
+          try {
+            ;(input as unknown as { setNativeProps?: (p: Record<string, unknown>) => void }).setNativeProps?.({
+              selection: { start: index, end: index },
+            })
+          } catch {
+            // 光标落点只是按行高估算的近似值，失败时退回默认落点
+          }
+        }
+      },
+      Platform.OS === 'web' ? 0 : 80
+    )
+  }
+
+  function onEditorTapAt(locX: number, locY: number) {
+    if (!chapter) return
+    // 按点击位置估算光标字符下标（中文按字号等宽近似），让光标落在手指附近
+    let index: number | null = null
+    const content = chapter.content ?? ''
+    if (editorViewport.w > 0 && content.length > 0) {
+      const pad = spacing.md
+      const usableW = Math.max(40, editorViewport.w - 2 - pad * 2)
+      const charW = Math.max(12, fontSize)
+      const charsPerLine = Math.max(1, Math.floor(usableW / charW))
+      const line = Math.max(0, Math.floor((locY - pad) / Math.max(14, lineHeight)))
+      const col = Math.max(0, Math.min(charsPerLine, Math.floor((locX - pad) / charW)))
+      index = Math.max(0, Math.min(content.length, line * charsPerLine + col))
+    }
+    enterEdit(index)
+  }
+
+  // 浏览态覆盖层：自己判断「轻点」还是「滑动」——位移超过阈值（或 ScrollView 接管滚动）就不进入编辑，
+  // 避免在正文里滑动阅读时误触聚焦、光标跟着手指跳。
+  const tapStartRef = useRef({ locX: 0, locY: 0, t: 0 })
+  const onEditorTapRef = useRef(onEditorTapAt)
+  onEditorTapRef.current = onEditorTapAt
+  const overlayPan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponderCapture: () => false,
+      onPanResponderTerminationRequest: () => true,
+      onPanResponderGrant: (e) => {
+        tapStartRef.current = {
+          locX: Number(e.nativeEvent.locationX ?? 0),
+          locY: Number(e.nativeEvent.locationY ?? 0),
+          t: Date.now(),
+        }
+      },
+      onPanResponderRelease: (_e, g) => {
+        const moved = Math.hypot(g.dx, g.dy)
+        const held = Date.now() - tapStartRef.current.t
+        if (moved <= 10 && held <= 700) {
+          onEditorTapRef.current(tapStartRef.current.locX, tapStartRef.current.locY)
+        }
+      },
+    })
+  ).current
+
+  function onEditorBlur() {
+    if (!editingRef.current) return
+    editingRef.current = false
+    setEditing(false)
+  }
+
+  function onEditorScrollBeginDrag() {
+    if (!editingRef.current) return
+    // 拖动正文 = 滚动阅读：收起键盘并退出编辑态，避免拖动中光标跟着手指跳
+    if (Platform.OS === 'web') {
+      editingRef.current = false
+      setEditing(false)
+      editorInputRef.current?.blur()
+    } else {
+      Keyboard.dismiss()
+    }
+  }
 
   function doReplaceAll() {
     if (!chapter || !findText) return
@@ -147,6 +292,9 @@ export function WritingScreen() {
 
   const fontSize = Math.max(15, Math.round((preset?.fontSize ?? 24) * 0.72))
   const lineHeight = Math.round(fontSize * (preset?.lineSpacing ?? 1.5))
+  const minEditorH = Math.max(140, editorViewport.h - 2)
+  // Android 端输入框在 ScrollView 内自然撑高；iOS / Web 用内容高度撑开（不额外加偏置，避免 Web 上 scrollHeight 反馈循环）
+  const editorHeightStyle = Platform.OS === 'android' ? null : { height: Math.max(minEditorH, editorContentH) }
 
   return (
     <View style={styles.root}>
@@ -189,26 +337,49 @@ export function WritingScreen() {
         </ScrollView>
       </View>
 
-      <TextInput
-        style={[
-          styles.editor,
-          {
-            fontSize,
-            lineHeight,
-            fontWeight: preset?.alignment === 'center' ? '400' : '400',
-          },
-        ]}
-        multiline
-        value={chapter?.content ?? ''}
-        onChangeText={updateContent}
-        placeholder="在这里开始码字……"
-        placeholderTextColor="#b3aa9b"
-        textAlignVertical="top"
-        textAlign={preset?.alignment === 'center' ? 'center' : 'left'}
-        scrollEnabled
-        autoCorrect={false}
-        autoCapitalize="none"
-      />
+      <View style={styles.editorBox} onLayout={onEditorLayout}>
+        <ScrollView
+          ref={editorScrollRef}
+          style={styles.editorScroll}
+          contentContainerStyle={styles.editorScrollContent}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          onScrollBeginDrag={onEditorScrollBeginDrag}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.editorWrap}>
+            <TextInput
+              ref={editorInputRef}
+              style={[
+                styles.editorInput,
+                { fontSize, lineHeight, minHeight: minEditorH },
+                editorHeightStyle,
+              ]}
+              multiline
+              editable={editing}
+              scrollEnabled={false}
+              value={chapter?.content ?? ''}
+              onChangeText={updateContent}
+              onContentSizeChange={onEditorContentSize}
+              onBlur={onEditorBlur}
+              placeholder="在这里开始码字……"
+              placeholderTextColor="#b3aa9b"
+              textAlignVertical="top"
+              textAlign={preset?.alignment === 'center' ? 'center' : 'left'}
+              autoCorrect={false}
+              autoCapitalize="none"
+              underlineColorAndroid="transparent"
+            />
+            {!editing ? (
+              <View
+                {...overlayPan.panHandlers}
+                style={StyleSheet.absoluteFill}
+                accessibilityLabel="正文区，点击开始编辑"
+              />
+            ) : null}
+          </View>
+        </ScrollView>
+      </View>
 
       <View style={styles.footer}>
         <Text style={styles.footerText}>
@@ -217,8 +388,8 @@ export function WritingScreen() {
         <Text style={[styles.footerText, saveState === 'error' && { color: colors.danger }]}>{saveText}</Text>
       </View>
 
-      {/* 目录抽屉 */}
-      <Sheet visible={catalogOpen} title="目录" onClose={() => setCatalogOpen(false)}>
+      {/* 目录：右侧滑出抽屉 */}
+      <SideDrawer visible={catalogOpen} title="目录" onClose={() => setCatalogOpen(false)}>
         <View style={styles.rowBetween}>
           <Text style={styles.dim}>共 {book?.volumes.length ?? 0} 卷</Text>
           <Btn label="+ 新建卷" small kind="primary" onPress={() => addVolume()} />
@@ -271,7 +442,7 @@ export function WritingScreen() {
           </View>
         ))}
         {!book?.volumes.length ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
-      </Sheet>
+      </SideDrawer>
 
       <BookShelfSheet visible={shelfOpen} onClose={() => setShelfOpen(false)} />
 
@@ -372,17 +543,20 @@ const styles = StyleSheet.create({
   },
   chapterWords: { fontSize: 12, color: colors.textDim },
   toolbar: { paddingHorizontal: spacing.lg, paddingVertical: 4, alignItems: 'center' },
-  editor: {
+  editorBox: { flex: 1, minHeight: 0, marginHorizontal: spacing.md, marginTop: 6 },
+  editorScroll: {
     flex: 1,
-    marginHorizontal: spacing.md,
-    marginTop: 6,
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.md,
-    paddingBottom: spacing.md,
     backgroundColor: colors.panel,
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
+  },
+  editorScrollContent: { flexGrow: 1 },
+  editorWrap: { position: 'relative', flexGrow: 1 },
+  editorInput: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.md,
     color: colors.text,
     fontFamily: Platform.select({ ios: 'Songti SC', android: 'serif', default: undefined }),
   },

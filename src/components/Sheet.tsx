@@ -1,6 +1,7 @@
-/** 底部抽屉弹层：移动端编辑表单、目录、详情统一用底部弹层承载。 */
-import React from 'react'
+/** 底部抽屉弹层：移动端编辑表单、详情统一用底部弹层承载；键盘弹出时自动抬升。 */
+import React, { useEffect, useRef, useState } from 'react'
 import {
+  Keyboard,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -9,6 +10,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type LayoutChangeEvent,
 } from 'react-native'
 import { colors, radius, spacing } from '../theme'
 
@@ -25,9 +27,70 @@ export function Sheet({
   children: React.ReactNode
   maxHeight?: `${number}%`
 }) {
+  // Android Modal 不会随软键盘自动调整窗口高度，这里按键盘高度补底部内边距把弹层整体抬起；
+  // 若某些机型 Modal 窗口本身已被键盘压缩（root 高度变小），按差值扣减，避免抬升两次。
+  const [lift, setLift] = useState(0)
+  const kbHeightRef = useRef(0)
+  const baseHeightRef = useRef(0)
+  const rootHeightRef = useRef(0)
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return
+    if (!visible) {
+      kbHeightRef.current = 0
+      baseHeightRef.current = 0
+      rootHeightRef.current = 0
+      setLift(0)
+      return
+    }
+    const applyLift = () => {
+      const kb = kbHeightRef.current
+      if (kb <= 0) {
+        setLift(0)
+        return
+      }
+      const base = baseHeightRef.current
+      const cur = rootHeightRef.current
+      const shrunk = base > 0 && cur > 0 ? Math.max(0, base - cur) : 0
+      setLift(Math.max(0, Math.round(kb - shrunk)))
+    }
+    const onShow = (e: { endCoordinates?: { height?: number } }) => {
+      kbHeightRef.current = Math.round(e.endCoordinates?.height ?? 0)
+      applyLift()
+    }
+    const onHide = () => {
+      kbHeightRef.current = 0
+      baseHeightRef.current = rootHeightRef.current || baseHeightRef.current
+      applyLift()
+    }
+    const s1 = Keyboard.addListener('keyboardDidShow', onShow)
+    const s2 = Keyboard.addListener('keyboardDidHide', onHide)
+    return () => {
+      s1.remove()
+      s2.remove()
+    }
+  }, [visible])
+
+  const onRootLayout = (e: LayoutChangeEvent) => {
+    const h = Math.round(e.nativeEvent.layout.height)
+    if (rootHeightRef.current === h) return
+    rootHeightRef.current = h
+    if (kbHeightRef.current <= 0) {
+      baseHeightRef.current = h
+      return
+    }
+    const base = baseHeightRef.current
+    const shrunk = base > 0 ? Math.max(0, base - h) : 0
+    setLift(Math.max(0, Math.round(kbHeightRef.current - shrunk)))
+  }
+
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent>
-      <KeyboardAvoidingView style={styles.root} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoidingView
+        style={[styles.root, Platform.OS === 'android' && { paddingBottom: lift }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        onLayout={onRootLayout}
+      >
         <Pressable style={styles.mask} onPress={onClose} />
         <View style={[styles.sheet, { maxHeight }]}>
           <View style={styles.head}>
@@ -38,6 +101,7 @@ export function Sheet({
           </View>
           <ScrollView
             keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             contentContainerStyle={{ padding: spacing.lg, paddingTop: spacing.sm }}
           >
             {children}
