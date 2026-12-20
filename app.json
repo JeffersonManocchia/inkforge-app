@@ -7,7 +7,6 @@
     "icon": "./assets/icon.png",
     "scheme": "inkforge",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.inkforge.app"
