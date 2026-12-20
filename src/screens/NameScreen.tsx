@@ -1,10 +1,12 @@
-/** 取名器页：9 大分类 / 39 子分类，带逐字释义与整体寓意，支持收藏。 */
-import React, { useEffect, useMemo, useState } from 'react'
+/** 取名器页：9 大分类 / 39 子分类，带逐字释义与整体寓意，支持收藏与一键复制。 */
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import * as Clipboard from 'expo-clipboard'
 import { NAME_CATEGORIES, getCategory, type GeneratedName, type NameCategoryId } from '../core'
 import { useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn, Chip, EmptyHint, SectionTitle } from '../ui'
+import { notice } from '../confirm'
 
 export function NameScreen() {
   const rollNames = useProject((s) => s.rollNames)
@@ -16,6 +18,28 @@ export function NameScreen() {
   const [results, setResults] = useState<GeneratedName[]>([])
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [favoritesOpen, setFavoritesOpen] = useState(false)
+  const [copied, setCopied] = useState('')
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(
+    () => () => {
+      if (copyTimer.current) clearTimeout(copyTimer.current)
+    },
+    []
+  )
+
+  /** 复制到系统剪贴板；copied 记录刚复制的内容键用于按钮短暂提示「已复制」。 */
+  async function copyText(key: string, text: string) {
+    if (!text) return
+    try {
+      await Clipboard.setStringAsync(text)
+      setCopied(key)
+      if (copyTimer.current) clearTimeout(copyTimer.current)
+      copyTimer.current = setTimeout(() => setCopied(''), 1500)
+    } catch {
+      notice('复制失败', '当前环境无法访问剪贴板，可长按文字手动选择复制。')
+    }
+  }
 
   const cat = useMemo(() => getCategory(category), [category])
 
@@ -68,7 +92,15 @@ export function NameScreen() {
 
       <View style={styles.rollRow}>
         <Btn label="换一批" kind="primary" onPress={reroll} style={{ marginRight: 8 }} />
-        <Text style={styles.dim}>点击名字卡片查看逐字释义与整体寓意</Text>
+        {results.length ? (
+          <Btn
+            label={copied === '__batch__' ? '已复制本批' : '复制本批'}
+            small
+            onPress={() => void copyText('__batch__', results.map((n) => n.full).join('、'))}
+            style={{ marginRight: 8 }}
+          />
+        ) : null}
+        <Text style={styles.dim}>点击名字卡片看释义；卡片右上角可复制单个名字</Text>
       </View>
 
       {results.map((n) => {
@@ -83,7 +115,23 @@ export function NameScreen() {
               </Text>
               <View style={{ flex: 1 }} />
               <Pressable
-                onPress={() => toggleFavorite(n)}
+                onPress={(e) => {
+                  e.stopPropagation?.()
+                  void copyText(n.full, n.full)
+                }}
+                hitSlop={8}
+                accessibilityLabel={`复制${n.full}`}
+                style={[styles.favBtn, { marginRight: 6 }, copied === n.full && { backgroundColor: colors.accentSoft, borderColor: colors.accent }]}
+              >
+                <Text style={{ fontSize: 12, color: copied === n.full ? colors.accent : colors.textDim }}>
+                  {copied === n.full ? '已复制' : '复制'}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={(e) => {
+                  e.stopPropagation?.()
+                  toggleFavorite(n)
+                }}
                 hitSlop={8}
                 style={[styles.favBtn, fav && { backgroundColor: colors.accentSoft, borderColor: colors.accent }]}
               >
@@ -143,7 +191,15 @@ export function NameScreen() {
                   {n.summary || n.meaning}
                 </Text>
               </View>
-              <Pressable onPress={() => toggleFavorite(n)} hitSlop={8} style={{ paddingLeft: 8 }}>
+              <Pressable
+                onPress={() => void copyText(`fav:${n.full}`, n.full)}
+                hitSlop={8}
+                accessibilityLabel={`复制收藏${n.full}`}
+                style={styles.favAction}
+              >
+                <Text style={{ color: colors.accent, fontSize: 12 }}>{copied === `fav:${n.full}` ? '已复制' : '复制'}</Text>
+              </Pressable>
+              <Pressable onPress={() => toggleFavorite(n)} hitSlop={8} style={styles.favAction}>
                 <Text style={{ color: colors.danger, fontSize: 12 }}>移除</Text>
               </Pressable>
             </View>
@@ -205,4 +261,5 @@ const styles = StyleSheet.create({
   },
   favName: { fontSize: 14, fontWeight: '700', color: colors.text },
   favMeaning: { fontSize: 11, color: colors.textDim, marginTop: 3, lineHeight: 16 },
+  favAction: { paddingLeft: 10, paddingVertical: 2 },
 })
