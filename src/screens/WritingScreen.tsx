@@ -32,7 +32,7 @@ function fmtDateTime(ts: number) {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
 
-export function WritingScreen() {
+export function WritingScreen({ keyboardLift = 0 }: { keyboardLift?: number }) {
   const books = useProject((s) => s.books)
   const currentBookId = useProject((s) => s.currentBookId)
   const currentChapterId = useProject((s) => s.currentChapterId)
@@ -84,6 +84,26 @@ export function WritingScreen() {
   const scrollYRef = useRef(0)
   const selectionRef = useRef({ start: 0, end: 0 })
   const pressStartRef = useRef({ x: 0, y: 0 })
+  const pressOriginRef = useRef<{ x: number; y: number } | null>(null)
+  const tapPendingRef = useRef<{ x: number; y: number } | null>(null)
+  const overlayRef = useRef<React.ComponentRef<typeof Pressable>>(null)
+  // 进入编辑时用受控 selection 把光标放到点击位置附近（Fabric 下比 setNativeProps 可靠），生效后立即交还原生控制
+  const [selOverride, setSelOverrideState] = useState<{ start: number; end: number } | null>(null)
+  const selOverrideRef = useRef<{ start: number; end: number } | null>(null)
+  const selTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  function setSelOverride(v: { start: number; end: number } | null) {
+    selOverrideRef.current = v
+    setSelOverrideState(v)
+  }
+
+  function clearSelOverride() {
+    if (selTimer.current) {
+      clearTimeout(selTimer.current)
+      selTimer.current = null
+    }
+    if (selOverrideRef.current) setSelOverride(null)
+  }
 
   const chapterWords = countChineseWords(chapter?.content ?? '')
   const totalWords = useMemo(() => {
@@ -109,6 +129,7 @@ export function WritingScreen() {
       clearTimeout(caretTimer.current)
       caretTimer.current = null
     }
+    clearSelOverride()
     setEditorContentH(0)
     scrollYRef.current = 0
     selectionRef.current = { start: 0, end: 0 }
@@ -161,6 +182,7 @@ export function WritingScreen() {
         clearTimeout(focusTimer.current)
         focusTimer.current = null
       }
+      clearSelOverride()
       editorInputRef.current?.blur()
     })
     return () => sub.remove()
@@ -170,6 +192,7 @@ export function WritingScreen() {
     () => () => {
       if (focusTimer.current) clearTimeout(focusTimer.current)
       if (caretTimer.current) clearTimeout(caretTimer.current)
+      if (selTimer.current) clearTimeout(selTimer.current)
     },
     []
   )
@@ -201,26 +224,24 @@ export function WritingScreen() {
     if (focusTimer.current) clearTimeout(focusTimer.current)
     editingRef.current = true
     setEditing(true)
-    if (index != null) selectionRef.current = { start: index, end: index }
-    // 先切到可编辑状态再聚焦（Android 需要等 editable 生效后才会弹出键盘）
-    const tryFocus = () => {
-      if (!editingRef.current) return
-      const input = editorInputRef.current
-      if (!input) return
-      input.focus()
-      if (index != null && Platform.OS !== 'web') {
-        try {
-          ;(input as unknown as { setNativeProps?: (p: Record<string, unknown>) => void }).setNativeProps?.({
-            selection: { start: index, end: index },
-          })
-        } catch {
-          // 光标落点只是按行高估算的近似值，失败时退回默认落点
+    if (index != null) {
+      selectionRef.current = { start: index, end: index }
+      // 受控 selection 把光标放到点击位置附近；首次 selectionChange 或 600ms 后交回原生控制
+      setSelOverride({ start: index, end: index })
+      if (selTimer.current) clearTimeout(selTimer.current)
+      selTimer.current = setTimeout(() => {
+        selTimer.current = null
+        if (selOverrideRef.current) {
+          selOverrideRef.current = null
+          setSelOverrideState(null)
         }
-      }
+      }, 600)
     }
+    // 先切到可编辑状态再聚焦（Android 需要等 editable 生效后才会弹出键盘）
     focusTimer.current = setTimeout(
       () => {
-        tryFocus()
+        if (!editingRef.current) return
+        editorInputRef.current?.focus()
         if (Platform.OS === 'web') return
         // 首次 focus 偶发未生效时补一次（已聚焦时 focus 为空操作，不会改动光标）
         focusTimer.current = setTimeout(() => {
@@ -236,6 +257,7 @@ export function WritingScreen() {
       clearTimeout(focusTimer.current)
       focusTimer.current = null
     }
+    clearSelOverride()
     editingRef.current = false
     setEditing(false)
     editorInputRef.current?.blur()
@@ -257,6 +279,17 @@ export function WritingScreen() {
       index = Math.max(0, Math.min(content.length, line * charsPerLine + col))
     }
     enterEdit(index)
+  }
+
+  function finishOverlayTap(pageX: number, pageY: number, locationX?: number, locationY?: number) {
+    // 原生 PressEvent 直接带相对覆盖层的 locationX/Y；Web 端用覆盖层的窗口坐标换算
+    if (typeof locationX === 'number' && typeof locationY === 'number') {
+      onEditorTapAt(locationX, locationY)
+      return
+    }
+    const o = pressOriginRef.current
+    if (o) onEditorTapAt(pageX - o.x, pageY - o.y)
+    else tapPendingRef.current = { x: pageX, y: pageY }
   }
 
   // 估算光标所在位置距正文内容顶部的高度（按中英文宽度与换行逐字累加，用于自动滚动）
@@ -318,20 +351,16 @@ export function WritingScreen() {
 
   function onEditorBlur() {
     if (!editingRef.current) return
+    clearSelOverride()
     editingRef.current = false
     setEditing(false)
   }
 
   function onEditorScrollBeginDrag() {
     if (!editingRef.current) return
-    // 拖动正文 = 滚动阅读：收起键盘并退出编辑态，避免拖动中光标跟着手指跳
-    if (Platform.OS === 'web') {
-      editingRef.current = false
-      setEditing(false)
-      editorInputRef.current?.blur()
-    } else {
-      Keyboard.dismiss()
-    }
+    // 拖动正文 = 滚动阅读：收起键盘并退出编辑态，避免拖动中光标跟着手指跳（Web 无键盘，聚焦引起的滚动不退出编辑）
+    if (Platform.OS === 'web') return
+    Keyboard.dismiss()
   }
 
   function doReplaceAll() {
@@ -398,7 +427,7 @@ export function WritingScreen() {
   const editorHeightStyle = Platform.OS === 'android' ? null : { height: Math.max(minEditorH, editorContentH) }
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, keyboardLift > 0 && { paddingBottom: keyboardLift }]}>
       <View style={styles.header}>
         <Pressable style={{ flex: 1, marginRight: 6 }} onPress={() => setShelfOpen(true)} accessibilityLabel="切换书籍">
           <Text style={styles.bookTitle} numberOfLines={1}>
@@ -464,10 +493,19 @@ export function WritingScreen() {
               editable={editing}
               scrollEnabled={false}
               value={chapter?.content ?? ''}
-              onChangeText={updateContent}
+              selection={selOverride ?? undefined}
+              onChangeText={(t) => {
+                if (selOverrideRef.current) clearSelOverride()
+                updateContent(t)
+              }}
               onContentSizeChange={onEditorContentSize}
               onSelectionChange={(e) => {
-                selectionRef.current = e.nativeEvent.selection
+                const sel = e.nativeEvent.selection
+                const cur = selOverrideRef.current
+                // 受控 selection 生效前的旧事件忽略，避免覆盖刚估算的落点
+                if (cur && (sel.start !== cur.start || sel.end !== cur.end)) return
+                selectionRef.current = sel
+                if (cur) clearSelOverride()
                 if (editingRef.current && kbHeightRef.current > 0) scheduleEnsureCaret(true, 30)
               }}
               onBlur={onEditorBlur}
@@ -482,16 +520,31 @@ export function WritingScreen() {
             {!editing ? (
               // 浏览态：普通 Pressable 覆盖层不拦截 ScrollView 手势，滑动只滚动、不聚焦；轻点才进入编辑
               <Pressable
+                ref={overlayRef}
                 style={StyleSheet.absoluteFill}
                 onPressIn={(e) => {
-                  pressStartRef.current = { x: e.nativeEvent.pageX, y: e.nativeEvent.pageY }
+                  const { pageX, pageY } = e.nativeEvent
+                  pressStartRef.current = { x: pageX, y: pageY }
+                  pressOriginRef.current = null
+                  tapPendingRef.current = null
+                  // Web 端 PressEvent 可能不带 locationX/Y，记录覆盖层的窗口坐标用于换算点击落点
+                  const node = overlayRef.current as unknown as {
+                    measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void
+                  } | null
+                  node?.measureInWindow?.((x, y) => {
+                    pressOriginRef.current = { x, y }
+                    const pendingTap = tapPendingRef.current
+                    if (pendingTap) {
+                      tapPendingRef.current = null
+                      onEditorTapAt(pendingTap.x - x, pendingTap.y - y)
+                    }
+                  })
                 }}
                 onPress={(e) => {
-                  const moved =
-                    Math.abs(e.nativeEvent.pageX - pressStartRef.current.x) +
-                    Math.abs(e.nativeEvent.pageY - pressStartRef.current.y)
+                  const { pageX, pageY, locationX, locationY } = e.nativeEvent
+                  const moved = Math.abs(pageX - pressStartRef.current.x) + Math.abs(pageY - pressStartRef.current.y)
                   if (moved > 10) return
-                  onEditorTapAt(e.nativeEvent.locationX, e.nativeEvent.locationY)
+                  finishOverlayTap(pageX, pageY, locationX, locationY)
                 }}
                 accessibilityLabel="正文区，点击开始编辑"
               />

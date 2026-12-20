@@ -1,6 +1,6 @@
 /** 墨铸移动端入口：安全区、底部标签栏、启动载入与后台自动保存。 */
-import React, { useEffect, useState } from 'react'
-import { AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
+import React, { useEffect, useRef, useState } from 'react'
+import { AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native'
 import { StatusBar } from 'expo-status-bar'
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useProject } from './src/store'
@@ -27,19 +27,56 @@ function Root() {
   const flush = useProject((s) => s.flush)
   const [tab, setTab] = useState<TabKey>('writing')
   const [keyboardUp, setKeyboardUp] = useState(false)
+  const [kbHeight, setKbHeight] = useState(0)
+  const [appHeight, setAppHeight] = useState(0)
+  const [kbLift, setKbLift] = useState(0)
   const insets = useSafeAreaInsets()
+  const kbHeightRef = useRef(0)
+  const appHeightRef = useRef(0)
+  const baseHeightRef = useRef(0)
 
-  // 键盘弹出时隐藏底部标签栏：否则 Android 调整窗口高度会把标签栏顶到键盘上方
+  // 记录键盘高度并隐藏底部标签栏：否则 Android 调整窗口高度会把标签栏顶到键盘上方
   useEffect(() => {
     const showEvt = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow'
     const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide'
-    const s1 = Keyboard.addListener(showEvt, () => setKeyboardUp(true))
-    const s2 = Keyboard.addListener(hideEvt, () => setKeyboardUp(false))
+    const s1 = Keyboard.addListener(showEvt, (e) => {
+      const h = Math.round(e?.endCoordinates?.height ?? 0)
+      kbHeightRef.current = h
+      setKeyboardUp(true)
+      setKbHeight(h)
+    })
+    const s2 = Keyboard.addListener(hideEvt, () => {
+      kbHeightRef.current = 0
+      setKeyboardUp(false)
+      setKbHeight(0)
+      setKbLift(0)
+    })
     return () => {
       s1.remove()
       s2.remove()
     }
   }, [])
+
+  // 键盘覆盖而非压缩窗口时（某些机型 / 全面屏），给码字页底部补键盘高度；系统已压缩窗口则不重复补
+  useEffect(() => {
+    if (kbHeight <= 0) {
+      setKbLift(0)
+      return
+    }
+    const t = setTimeout(() => {
+      const base = baseHeightRef.current
+      const shrunk = base > 0 ? Math.max(0, base - appHeightRef.current) : 0
+      setKbLift(Math.max(0, kbHeight - shrunk))
+    }, 220)
+    return () => clearTimeout(t)
+  }, [kbHeight, appHeight])
+
+  function onRootLayout(e: LayoutChangeEvent) {
+    const h = Math.round(e.nativeEvent.layout.height)
+    appHeightRef.current = h
+    setAppHeight(h)
+    if (kbHeightRef.current === 0) baseHeightRef.current = h
+  }
 
   useEffect(() => {
     void hydrate()
@@ -61,10 +98,10 @@ function Root() {
   }
 
   return (
-    <SafeAreaView style={styles.root} edges={['top', 'left', 'right']}>
+    <SafeAreaView style={styles.root} edges={['top', 'left', 'right']} onLayout={onRootLayout}>
       <StatusBar style="dark" />
       <View style={{ flex: 1, width: '100%', minWidth: 0 }}>
-        {tab === 'writing' ? <WritingScreen /> : null}
+        {tab === 'writing' ? <WritingScreen keyboardLift={kbLift} /> : null}
         {tab === 'outline' ? <OutlineScreen /> : null}
         {tab === 'characters' ? <CharacterScreen /> : null}
         {tab === 'names' ? <NameScreen /> : null}
