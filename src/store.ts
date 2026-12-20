@@ -5,6 +5,7 @@
 import { create } from 'zustand'
 import {
   BUILTIN_PRESETS,
+  BUILTIN_SENSITIVE_WORDS,
   DEFAULT_PRESET,
   applyLayout,
   contentHash,
@@ -15,6 +16,7 @@ import {
   type ChapterVersion,
   type Character,
   type CharacterRelation,
+  type FeeSettings,
   type FormatPreset,
   type GeneratedName,
   type InspirationNote,
@@ -66,6 +68,15 @@ function mergePresets(saved?: FormatPreset[]): FormatPreset[] {
   return out
 }
 
+/** 稿费预测默认值：与桌面端 mergeFeeSettings 保持一致（千字 30 元、日更 4000 字、每月 30 天）。 */
+function mergeFeeSettings(saved?: Partial<FeeSettings>): FeeSettings {
+  return {
+    pricePerK: typeof saved?.pricePerK === 'number' && saved.pricePerK >= 0 ? saved.pricePerK : 30,
+    dailyWords: saved?.dailyWords && saved.dailyWords > 0 ? saved.dailyWords : 4000,
+    daysPerMonth: saved?.daysPerMonth && saved.daysPerMonth > 0 ? saved.daysPerMonth : 30,
+  }
+}
+
 export interface MobileProjectData extends ProjectData {
   currentBookId?: string
   currentChapterId?: string
@@ -83,6 +94,8 @@ interface AppState {
   inspirations: InspirationNote[]
   presets: FormatPreset[]
   favoriteNames: GeneratedName[]
+  sensitiveWords: string[]
+  feeSettings: FeeSettings
   currentBookId: string
   currentChapterId: string
   presetId: string
@@ -131,6 +144,11 @@ interface AppState {
 
   toggleFavorite: (n: GeneratedName) => void
   rollNames: (category: NameCategoryId | string, subCategory?: string, gender?: 'm' | 'f' | 'n', count?: number) => GeneratedName[]
+
+  /** 添加自定义敏感词（自动去重、跳过空词与内置词），返回实际新增数量。 */
+  addSensitiveWords: (words: string[]) => number
+  removeSensitiveWord: (word: string) => void
+  updateFeeSettings: (patch: Partial<FeeSettings>) => void
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
@@ -147,6 +165,8 @@ function serialize(s: AppState): MobileProjectData {
     inspirations: s.inspirations,
     presets: s.presets,
     favoriteNames: s.favoriteNames,
+    sensitiveWords: s.sensitiveWords,
+    feeSettings: s.feeSettings,
     currentBookId: s.currentBookId,
     currentChapterId: s.currentChapterId,
     presetId: s.presetId,
@@ -182,6 +202,8 @@ export const useProject = create<AppState>((set, get) => {
     inspirations: [],
     presets: mergePresets(),
     favoriteNames: [],
+    sensitiveWords: [],
+    feeSettings: mergeFeeSettings(),
     currentBookId: '',
     currentChapterId: '',
     presetId: 'default',
@@ -205,6 +227,8 @@ export const useProject = create<AppState>((set, get) => {
             inspirations: d.inspirations ?? [],
             presets: mergePresets(d.presets),
             favoriteNames: d.favoriteNames ?? [],
+            sensitiveWords: (d.sensitiveWords ?? []).filter((w) => typeof w === 'string' && w.trim()).map((w) => w.trim()),
+            feeSettings: mergeFeeSettings(d.feeSettings),
             currentBookId: fixed.currentBookId,
             currentChapterId: fixed.currentChapterId,
             presetId: d.presetId || 'default',
@@ -227,6 +251,8 @@ export const useProject = create<AppState>((set, get) => {
         inspirations: [],
         presets: mergePresets(),
         favoriteNames: [],
+        sensitiveWords: [],
+        feeSettings: mergeFeeSettings(),
         currentBookId: book.id,
         currentChapterId: book.volumes[0].chapters[0].id,
         presetId: 'default',
@@ -697,6 +723,49 @@ export const useProject = create<AppState>((set, get) => {
 
     rollNames(category, subCategory, gender = 'n', count = 6) {
       return generateNameBatch(count, { category, subCategory, gender })
+    },
+
+    addSensitiveWords(words) {
+      const s = get()
+      const existing = new Set<string>([...BUILTIN_SENSITIVE_WORDS, ...s.sensitiveWords])
+      const next = [...s.sensitiveWords]
+      let added = 0
+      for (const raw of words) {
+        const w = String(raw ?? '').trim()
+        if (!w || existing.has(w)) continue
+        existing.add(w)
+        next.push(w)
+        added++
+      }
+      if (added > 0) afterChange({ sensitiveWords: next })
+      return added
+    },
+
+    removeSensitiveWord(word) {
+      const s = get()
+      const next = s.sensitiveWords.filter((w) => w !== word)
+      if (next.length === s.sensitiveWords.length) return
+      afterChange({ sensitiveWords: next })
+    },
+
+    updateFeeSettings(patch) {
+      const s = get()
+      const cur = s.feeSettings
+      const next: FeeSettings = {
+        pricePerK:
+          typeof patch.pricePerK === 'number' && Number.isFinite(patch.pricePerK) && patch.pricePerK >= 0
+            ? Math.round(patch.pricePerK * 100) / 100
+            : cur.pricePerK,
+        dailyWords:
+          typeof patch.dailyWords === 'number' && Number.isFinite(patch.dailyWords) && patch.dailyWords >= 0
+            ? Math.round(patch.dailyWords)
+            : cur.dailyWords,
+        daysPerMonth:
+          typeof patch.daysPerMonth === 'number' && Number.isFinite(patch.daysPerMonth)
+            ? Math.min(31, Math.max(1, Math.round(patch.daysPerMonth)))
+            : cur.daysPerMonth,
+      }
+      afterChange({ feeSettings: next })
     },
   }
 })

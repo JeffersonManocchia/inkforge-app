@@ -102,6 +102,7 @@ export function Field({
   label,
   value,
   onChangeText,
+  onEndEditing,
   placeholder,
   multiline,
   keyboardType,
@@ -111,6 +112,7 @@ export function Field({
   label?: string
   value: string
   onChangeText: (v: string) => void
+  onEndEditing?: () => void
   placeholder?: string
   multiline?: boolean
   keyboardType?: KeyboardTypeOptions
@@ -123,6 +125,7 @@ export function Field({
       <TextInput
         value={value}
         onChangeText={onChangeText}
+        onBlur={onEndEditing}
         placeholder={placeholder}
         placeholderTextColor="#a69d8e"
         multiline={multiline}
