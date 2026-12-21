@@ -254,6 +254,11 @@ interface AppState {
   addChapter: (volumeId: string) => Chapter | null
   renameChapter: (chapterId: string, title: string) => void
   deleteChapter: (chapterId: string) => void
+  /**
+   * 移动章节：同卷内重排或跨卷移动。`toIndex` 为章节从原位置移除后、在目标卷中的插入下标
+   * （0 表示卷首，>= 目标卷长度表示卷末）。返回是否发生实际移动。
+   */
+  moveChapter: (chapterId: string, toVolumeId: string, toIndex: number) => boolean
   updateContent: (content: string) => void
   formatCurrent: (blank?: boolean) => void
   setPresetId: (id: string) => void
@@ -661,6 +666,41 @@ export const useProject = create<AppState>((set, get) => {
         }
       }
       afterChange({ books: nextBooks })
+    },
+
+    moveChapter(chapterId, toVolumeId, toIndex) {
+      const s = get()
+      const book = s.books.find((b) => b.id === s.currentBookId)
+      if (!book) return false
+      const fromVol = book.volumes.find((v) => v.chapters.some((c) => c.id === chapterId))
+      const toVol = book.volumes.find((v) => v.id === toVolumeId)
+      if (!fromVol || !toVol) return false
+      const moving = fromVol.chapters.find((c) => c.id === chapterId)
+      if (!moving) return false
+      const now = Date.now()
+      const renumber = (list: Chapter[]) => list.map((c, i) => (c.order === i ? c : { ...c, order: i }))
+      let volumes: Volume[]
+      if (fromVol.id === toVol.id) {
+        const fromIndex = fromVol.chapters.findIndex((c) => c.id === chapterId)
+        const target = Math.max(0, Math.min(fromVol.chapters.length - 1, Math.floor(toIndex)))
+        if (target === fromIndex) return false
+        const list = fromVol.chapters.filter((c) => c.id !== chapterId)
+        list.splice(target, 0, { ...moving, updatedAt: now })
+        volumes = book.volumes.map((v) => (v.id === fromVol.id ? { ...v, chapters: renumber(list) } : v))
+      } else {
+        const fromRest = renumber(fromVol.chapters.filter((c) => c.id !== chapterId))
+        const toList = toVol.chapters.slice()
+        const target = Math.max(0, Math.min(toList.length, Math.floor(toIndex)))
+        toList.splice(target, 0, { ...moving, volumeId: toVol.id, updatedAt: now })
+        volumes = book.volumes.map((v) => {
+          if (v.id === fromVol.id) return { ...v, chapters: fromRest }
+          if (v.id === toVol.id) return { ...v, chapters: renumber(toList) }
+          return v
+        })
+      }
+      const books = s.books.map((b) => (b.id === book.id ? { ...b, updatedAt: now, volumes } : b))
+      afterChange({ books })
+      return true
     },
 
     updateContent(content) {

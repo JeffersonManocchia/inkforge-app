@@ -5,6 +5,8 @@ import { StatusBar } from 'expo-status-bar'
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useProject } from './src/store'
 import { usePomodoro } from './src/pomodoro'
+import { formatLockResult, useLock } from './src/lock'
+import { notice } from './src/confirm'
 import { colors, spacing } from './src/theme'
 import { WritingScreen } from './src/screens/WritingScreen'
 import { OutlineScreen } from './src/screens/OutlineScreen'
@@ -30,6 +32,8 @@ function Root() {
   const [keyboardUp, setKeyboardUp] = useState(false)
   const insets = useSafeAreaInsets()
   const pomoRunning = usePomodoro((s) => s.running)
+  const lockActive = useLock((s) => s.active)
+  const lockFinished = useLock((s) => s.finished)
 
   // 番茄钟计时器挂在根部：关闭统计弹层 / 切换底部标签页时仍继续走时，到点自动记录番茄
   useEffect(() => {
@@ -37,6 +41,19 @@ function Root() {
     const t = setInterval(() => usePomodoro.getState().tick(), 250)
     return () => clearInterval(t)
   }, [pomoRunning])
+
+  // 强制锁定同样挂在根部：切换底部标签页时仍计时，并在字数达标 / 到点时自动解锁
+  useEffect(() => {
+    if (!lockActive) return
+    const t = setInterval(() => useLock.getState().tick(), 250)
+    return () => clearInterval(t)
+  }, [lockActive])
+
+  useEffect(() => {
+    if (!lockFinished) return
+    useLock.getState().clearFinished()
+    notice('强制锁定完成', formatLockResult(lockFinished))
+  }, [lockFinished])
 
   // 草稿载入后把已保存的专注 / 休息时长同步到番茄钟初始显示
   useEffect(() => {
