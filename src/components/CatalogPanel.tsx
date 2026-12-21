@@ -1,20 +1,206 @@
-/** 目录抽屉内容：卷可折叠（默认只展开当前章所在卷），仅展开的卷渲染章节，避免大量卷 / 章一次性挂载卡顿。 */
-import React, { useMemo, useState } from 'react'
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
-import { countChineseWords, type Book, type ChapterNumberStyle, type Volume } from '../core'
+/** 目录抽屉内容：手风琴式卷折叠（同时只展开一卷，默认当前章所在卷），仅渲染展开卷的章节，正文字数延后分片统计。 */
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Pressable, StyleSheet, Text, TextInput, View, type TextInputInstance } from 'react-native'
+import { countChineseWords, type Book, type Chapter, type ChapterNumberStyle, type Volume } from '../core'
 import { useProject } from '../store'
-import { colors, radius, spacing } from '../theme'
+import { colors, radius } from '../theme'
 import { Btn, Segmented } from '../ui'
 import { confirmAction, notice } from '../confirm'
 
-function initialExpanded(book: Book | null, currentChapterId: string): Record<string, boolean> {
-  const map: Record<string, boolean> = {}
-  if (!book || !book.volumes.length) return map
+function initialExpandedId(book: Book | null, currentChapterId: string): string | null {
+  if (!book || !book.volumes.length) return null
   const curVol = book.volumes.find((v) => v.chapters.some((c) => c.id === currentChapterId))
-  const target = curVol ?? book.volumes[0]
-  if (target) map[target.id] = true
-  return map
+  return (curVol ?? book.volumes[0]).id
 }
+
+type CountCache = Map<string, { content: string; count: number }>
+
+/** 卷标题：默认纯文本（避免为每一卷挂原生输入框），点击后才切换为输入框编辑。 */
+function VolumeTitle({
+  volumeId,
+  title,
+  editing,
+  onStartRename,
+  onCommitRename,
+}: {
+  volumeId: string
+  title: string
+  editing: boolean
+  onStartRename: (id: string) => void
+  onCommitRename: (id: string, title: string) => void
+}) {
+  const [draft, setDraft] = useState(title)
+  const committedRef = useRef(false)
+  const inputRef = useRef<TextInputInstance>(null)
+
+  useEffect(() => {
+    if (!editing) return
+    setDraft(title)
+    committedRef.current = false
+    // 等点击事件序列结束后再聚焦，避免 Pressable 的抬起事件把刚挂载的输入框瞬间失焦
+    const timer = setTimeout(() => inputRef.current?.focus(), 0)
+    return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing])
+
+  if (!editing) {
+    return (
+      <Pressable
+        style={styles.titlePress}
+        onPress={() => onStartRename(volumeId)}
+        accessibilityRole="button"
+        accessibilityLabel={`重命名卷 ${title || '未命名卷'}`}
+      >
+        <Text style={[styles.volumeTitleText, !title.trim() && styles.titlePlaceholder]} numberOfLines={1}>
+          {title || '未命名卷'}
+        </Text>
+      </Pressable>
+    )
+  }
+
+  function commit() {
+    if (committedRef.current) return
+    committedRef.current = true
+    onCommitRename(volumeId, draft)
+  }
+
+  return (
+    <TextInput
+      ref={inputRef}
+      style={styles.volumeTitleInput}
+      value={draft}
+      onChangeText={setDraft}
+      selectTextOnFocus
+      onBlur={commit}
+      onSubmitEditing={commit}
+      placeholder="卷名"
+      placeholderTextColor="#a69d8e"
+      returnKeyType="done"
+    />
+  )
+}
+
+const ChapterRow = React.memo(function ChapterRow({
+  chapter,
+  active,
+  count,
+  onPickChapter,
+  onDeleteChapter,
+}: {
+  chapter: Chapter
+  active: boolean
+  count: number | undefined
+  onPickChapter: (id: string) => void
+  onDeleteChapter: (id: string, title: string) => void
+}) {
+  return (
+    <View style={[styles.chapterRow, active && styles.chapterRowActive]}>
+      <Pressable style={{ flex: 1 }} accessibilityLabel={`章节 ${chapter.title}`} onPress={() => onPickChapter(chapter.id)}>
+        <Text style={[styles.chapterRowTitle, active && { color: colors.accent, fontWeight: '700' }]}>{chapter.title}</Text>
+        <Text style={styles.dim}>{count === undefined ? '…' : `${count} 字`}</Text>
+      </Pressable>
+      <Pressable
+        onPress={() => onDeleteChapter(chapter.id, chapter.title)}
+        hitSlop={8}
+        style={styles.deleteBtn}
+        accessibilityLabel={`删除章节 ${chapter.title}`}
+      >
+        <Text style={{ color: colors.danger, fontSize: 16 }}>×</Text>
+      </Pressable>
+    </View>
+  )
+})
+
+const VolumeItem = React.memo(function VolumeItem({
+  volume,
+  open,
+  activeChapterId,
+  showDelete,
+  editing,
+  wordCounts,
+  onToggle,
+  onStartRename,
+  onCommitRename,
+  onAddChapter,
+  onDeleteVolume,
+  onPickChapter,
+  onDeleteChapter,
+}: {
+  volume: Volume
+  open: boolean
+  activeChapterId: string
+  showDelete: boolean
+  editing: boolean
+  wordCounts: Record<string, number>
+  onToggle: (id: string) => void
+  onStartRename: (id: string) => void
+  onCommitRename: (id: string, title: string) => void
+  onAddChapter: (id: string) => void
+  onDeleteVolume: (v: Volume) => void
+  onPickChapter: (id: string) => void
+  onDeleteChapter: (id: string, title: string) => void
+}) {
+  const hasCurrent = volume.chapters.some((c) => c.id === activeChapterId)
+  return (
+    <View style={styles.volumeBlock}>
+      <View style={styles.volumeHead}>
+        <Pressable
+          onPress={() => onToggle(volume.id)}
+          hitSlop={8}
+          style={styles.volumeToggle}
+          accessibilityRole="button"
+          accessibilityLabel={`${open ? '收起' : '展开'}卷 ${volume.title || '未命名卷'}`}
+        >
+          <Text style={styles.volumeToggleText}>{open ? '▾' : '▸'}</Text>
+        </Pressable>
+        <VolumeTitle
+          volumeId={volume.id}
+          title={volume.title}
+          editing={editing}
+          onStartRename={onStartRename}
+          onCommitRename={onCommitRename}
+        />
+        <Btn label="+ 章" small onPress={() => onAddChapter(volume.id)} />
+        {showDelete ? (
+          <Pressable
+            onPress={() => onDeleteVolume(volume)}
+            hitSlop={8}
+            style={styles.volumeDeleteBtn}
+            accessibilityLabel={`删除卷 ${volume.title}`}
+          >
+            <Text style={{ color: colors.danger, fontSize: 16, fontWeight: '600' }}>×</Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {open ? (
+        <>
+          {volume.chapters.map((c) => (
+            <ChapterRow
+              key={c.id}
+              chapter={c}
+              active={c.id === activeChapterId}
+              count={wordCounts[c.id]}
+              onPickChapter={onPickChapter}
+              onDeleteChapter={onDeleteChapter}
+            />
+          ))}
+          {volume.chapters.length === 0 ? <Text style={styles.dim}>本卷暂无章节，点击「+ 章」新建。</Text> : null}
+        </>
+      ) : (
+        <Pressable
+          onPress={() => onToggle(volume.id)}
+          style={styles.collapsedMeta}
+          accessibilityLabel={`展开卷内容 ${volume.title}`}
+        >
+          <Text style={styles.dim}>
+            共 {volume.chapters.length} 章{hasCurrent ? ' · 含当前章' : ''}
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  )
+})
 
 export function CatalogPanel({
   book,
@@ -25,45 +211,101 @@ export function CatalogPanel({
   currentChapterId: string
   onPickChapter: (chapterId: string) => void
 }) {
-  const addVolume = useProject((s) => s.addVolume)
-  const renameVolume = useProject((s) => s.renameVolume)
-  const deleteVolume = useProject((s) => s.deleteVolume)
   const chapterNumberStyle = useProject((s) => s.chapterNumberStyle)
-  const setChapterNumberStyle = useProject((s) => s.setChapterNumberStyle)
-  const addChapter = useProject((s) => s.addChapter)
-  const deleteChapter = useProject((s) => s.deleteChapter)
 
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => initialExpanded(book, currentChapterId))
+  // 手风琴：同时只展开一卷（null 表示全部折叠）
+  const [expandedId, setExpandedId] = useState<string | null>(() => initialExpandedId(book, currentChapterId))
+  const [editingVolumeId, setEditingVolumeId] = useState<string | null>(null)
 
-  // 只统计已展开卷的字数，折叠卷不扫描正文；展开某个卷时按需计算一次
-  const wordCounts = useMemo(() => {
-    const map: Record<string, number> = {}
-    if (!book) return map
-    for (const v of book.volumes) {
-      if (!expanded[v.id]) continue
-      for (const c of v.chapters) map[c.id] = countChineseWords(c.content ?? '')
+  // 章节字数：缓存按章 id + 正文引用校验；展开某卷时先渲染行，再在空闲分片里补齐字数，避免展开瞬间扫描长正文卡顿
+  const cacheRef = useRef<CountCache>(new Map())
+  const [counts, setCounts] = useState<Record<string, number>>({})
+
+  useEffect(() => {
+    if (!expandedId || !book) {
+      setCounts({})
+      return
     }
-    return map
-  }, [book, expanded])
+    const vol = book.volumes.find((v) => v.id === expandedId)
+    if (!vol) {
+      setCounts({})
+      return
+    }
+    const cache = cacheRef.current
+    // 清理已删除章节的缓存，避免持有旧正文引用
+    if (cache.size) {
+      const valid = new Set<string>()
+      for (const v of book.volumes) for (const c of v.chapters) valid.add(c.id)
+      for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key)
+    }
 
-  function toggleVolume(id: string) {
-    setExpanded((prev) => ({ ...prev, [id]: !prev[id] }))
-  }
+    let cancelled = false
+    const known: Record<string, number> = {}
+    const missing: Chapter[] = []
+    for (const c of vol.chapters) {
+      const content = c.content ?? ''
+      const hit = cache.get(c.id)
+      if (hit && hit.content === content) known[c.id] = hit.count
+      else missing.push(c)
+    }
+    setCounts(known)
+    if (!missing.length) return
 
-  function onAddVolume() {
-    addVolume()
+    let i = 0
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const run = () => {
+      if (cancelled) return
+      const start = Date.now()
+      const batch: Record<string, number> = {}
+      while (i < missing.length && Date.now() - start < 6) {
+        const c = missing[i++]
+        const content = c.content ?? ''
+        const count = countChineseWords(content)
+        cache.set(c.id, { content, count })
+        batch[c.id] = count
+      }
+      if (!cancelled && Object.keys(batch).length) setCounts((prev) => ({ ...prev, ...batch }))
+      if (i < missing.length) timer = setTimeout(run, 0)
+    }
+    timer = setTimeout(run, 0)
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [book, expandedId])
+
+  const toggleVolume = useCallback((id: string) => {
+    setEditingVolumeId(null)
+    setExpandedId((prev) => (prev === id ? null : id))
+  }, [])
+
+  const startRename = useCallback((id: string) => setEditingVolumeId(id), [])
+
+  const commitRename = useCallback((id: string, title: string) => {
     const st = useProject.getState()
-    const b = st.books.find((x) => x.id === st.currentBookId)
+    const cur = st.books.find((b) => b.id === st.currentBookId)
+    const vol = cur?.volumes.find((v) => v.id === id)
+    if (vol && vol.title !== title) st.renameVolume(id, title)
+    setEditingVolumeId((prev) => (prev === id ? null : prev))
+  }, [])
+
+  const onAddVolume = useCallback(() => {
+    const st = useProject.getState()
+    st.addVolume()
+    const next = useProject.getState()
+    const b = next.books.find((x) => x.id === next.currentBookId)
     const last = b?.volumes[b.volumes.length - 1]
-    if (last) setExpanded((prev) => ({ ...prev, [last.id]: true }))
-  }
+    setEditingVolumeId(null)
+    if (last) setExpandedId(last.id)
+  }, [])
 
-  function onAddChapter(volumeId: string) {
-    addChapter(volumeId)
-    setExpanded((prev) => (prev[volumeId] ? prev : { ...prev, [volumeId]: true }))
-  }
+  const onAddChapter = useCallback((volumeId: string) => {
+    useProject.getState().addChapter(volumeId)
+    setEditingVolumeId(null)
+    setExpandedId(volumeId)
+  }, [])
 
-  function onDeleteVolume(v: Volume) {
+  const onDeleteVolume = useCallback((v: Volume) => {
     const n = v.chapters.length
     const name = v.title.trim() || '未命名卷'
     const msg =
@@ -71,27 +313,37 @@ export function CatalogPanel({
         ? `删除卷「${name}」会同时删除其中 ${n} 章（含正文），此操作不可撤销。`
         : `确定删除卷「${name}」吗？`
     confirmAction('删除卷', msg, () => {
-      const ok = deleteVolume(v.id)
+      const st = useProject.getState()
+      const ok = st.deleteVolume(v.id)
       if (!ok) {
         notice('无法删除', '至少需要保留一卷。')
         return
       }
-      setExpanded((prev) => {
-        if (!(v.id in prev)) return prev
-        const next = { ...prev }
-        delete next[v.id]
-        return next
+      setEditingVolumeId((prev) => (prev === v.id ? null : prev))
+      setExpandedId((prev) => {
+        if (prev !== v.id) return prev
+        const next = useProject.getState()
+        const b = next.books.find((x) => x.id === next.currentBookId)
+        if (!b || !b.volumes.length) return null
+        const cur = b.volumes.find((vol) => vol.chapters.some((c) => c.id === next.currentChapterId))
+        return (cur ?? b.volumes[0]).id
       })
     })
-  }
+  }, [])
 
-  function onDeleteChapter(id: string, title: string) {
-    confirmAction('删除章节', `确定删除「${title}」？该操作会同时从本地草稿中移除本章。`, () => deleteChapter(id), {
-      confirmLabel: '删除',
-    })
-  }
+  const onDeleteChapter = useCallback((id: string, title: string) => {
+    confirmAction(
+      '删除章节',
+      `确定删除「${title}」？该操作会同时从本地草稿中移除本章。`,
+      () => {
+        useProject.getState().deleteChapter(id)
+      },
+      { confirmLabel: '删除' }
+    )
+  }, [])
 
   const volumeCount = book?.volumes.length ?? 0
+  const emptyCounts = useMemo<Record<string, number>>(() => ({}), [])
 
   return (
     <View>
@@ -108,84 +360,31 @@ export function CatalogPanel({
               { value: 'arabic', label: '阿拉伯 第1章' },
             ]}
             value={chapterNumberStyle}
-            onChange={(v) => setChapterNumberStyle(v)}
+            onChange={(v) => useProject.getState().setChapterNumberStyle(v)}
           />
         </View>
       </View>
-      <Text style={styles.styleHint}>只影响之后新建的卷与章节，不改已有章节标题。</Text>
+      <Text style={styles.styleHint}>只影响之后新建的卷与章节，不改已有章节标题。每次只展开一卷。</Text>
 
       {book?.volumes.map((v) => {
-        const open = !!expanded[v.id]
-        const hasCurrent = v.chapters.some((c) => c.id === currentChapterId)
+        const open = v.id === expandedId
         return (
-          <View key={v.id} style={styles.volumeBlock}>
-            <View style={styles.volumeHead}>
-              <Pressable
-                onPress={() => toggleVolume(v.id)}
-                hitSlop={8}
-                style={styles.volumeToggle}
-                accessibilityRole="button"
-                accessibilityLabel={`${open ? '收起' : '展开'}卷 ${v.title || '未命名卷'}`}
-              >
-                <Text style={styles.volumeToggleText}>{open ? '▾' : '▸'}</Text>
-              </Pressable>
-              <TextInput
-                style={styles.volumeTitleInput}
-                value={v.title}
-                onChangeText={(t) => renameVolume(v.id, t)}
-                placeholder="卷名"
-                placeholderTextColor="#a69d8e"
-              />
-              <Btn label="+ 章" small onPress={() => onAddChapter(v.id)} />
-              {volumeCount > 1 ? (
-                <Pressable
-                  onPress={() => onDeleteVolume(v)}
-                  hitSlop={8}
-                  style={styles.volumeDeleteBtn}
-                  accessibilityLabel={`删除卷 ${v.title}`}
-                >
-                  <Text style={{ color: colors.danger, fontSize: 16, fontWeight: '600' }}>×</Text>
-                </Pressable>
-              ) : null}
-            </View>
-
-            {open ? (
-              <>
-                {v.chapters.map((c) => {
-                  const active = c.id === currentChapterId
-                  return (
-                    <View key={c.id} style={[styles.chapterRow, active && styles.chapterRowActive]}>
-                      <Pressable
-                        style={{ flex: 1 }}
-                        accessibilityLabel={`章节 ${c.title}`}
-                        onPress={() => onPickChapter(c.id)}
-                      >
-                        <Text style={[styles.chapterRowTitle, active && { color: colors.accent, fontWeight: '700' }]}>
-                          {c.title}
-                        </Text>
-                        <Text style={styles.dim}>{wordCounts[c.id] ?? 0} 字</Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => onDeleteChapter(c.id, c.title)}
-                        hitSlop={8}
-                        style={styles.deleteBtn}
-                        accessibilityLabel={`删除章节 ${c.title}`}
-                      >
-                        <Text style={{ color: colors.danger, fontSize: 16 }}>×</Text>
-                      </Pressable>
-                    </View>
-                  )
-                })}
-                {v.chapters.length === 0 ? <Text style={styles.dim}>本卷暂无章节，点击「+ 章」新建。</Text> : null}
-              </>
-            ) : (
-              <Pressable onPress={() => toggleVolume(v.id)} style={styles.collapsedMeta} accessibilityLabel={`展开卷内容 ${v.title}`}>
-                <Text style={styles.dim}>
-                  共 {v.chapters.length} 章{hasCurrent ? ' · 含当前章' : ''}
-                </Text>
-              </Pressable>
-            )}
-          </View>
+          <VolumeItem
+            key={v.id}
+            volume={v}
+            open={open}
+            activeChapterId={currentChapterId}
+            showDelete={volumeCount > 1}
+            editing={editingVolumeId === v.id}
+            wordCounts={open ? counts : emptyCounts}
+            onToggle={toggleVolume}
+            onStartRename={startRename}
+            onCommitRename={commitRename}
+            onAddChapter={onAddChapter}
+            onDeleteVolume={onDeleteVolume}
+            onPickChapter={onPickChapter}
+            onDeleteChapter={onDeleteChapter}
+          />
         )
       })}
       {!volumeCount ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
@@ -215,7 +414,23 @@ const styles = StyleSheet.create({
     marginRight: 2,
   },
   volumeToggleText: { fontSize: 13, color: colors.textDim, fontWeight: '700' },
-  volumeTitleInput: { flex: 1, minWidth: 0, fontSize: 14, fontWeight: '700', color: colors.text, paddingVertical: 2 },
+  titlePress: { flex: 1, minWidth: 0, paddingVertical: 2 },
+  volumeTitleText: { fontSize: 14, fontWeight: '700', color: colors.text },
+  titlePlaceholder: { color: '#a69d8e', fontWeight: '400' },
+  volumeTitleInput: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.text,
+    paddingVertical: 0,
+    paddingHorizontal: 4,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 6,
+    backgroundColor: colors.bg,
+    minHeight: 30,
+  },
   volumeDeleteBtn: { paddingHorizontal: 8, paddingVertical: 2 },
   collapsedMeta: { paddingTop: 6, paddingLeft: 28 },
   chapterRow: {
