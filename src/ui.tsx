@@ -106,6 +106,7 @@ export function Field({
   placeholder,
   multiline,
   keyboardType,
+  editable = true,
   style,
   inputStyle,
 }: {
@@ -116,6 +117,7 @@ export function Field({
   placeholder?: string
   multiline?: boolean
   keyboardType?: KeyboardTypeOptions
+  editable?: boolean
   style?: StyleProp<ViewStyle>
   inputStyle?: StyleProp<TextStyle>
 }) {
@@ -130,8 +132,9 @@ export function Field({
         placeholderTextColor="#a69d8e"
         multiline={multiline}
         keyboardType={keyboardType}
+        editable={editable}
         textAlignVertical={multiline ? 'top' : 'center'}
-        style={[styles.input, multiline && { minHeight: 84, paddingTop: 8 }, inputStyle]}
+        style={[styles.input, multiline && { minHeight: 84, paddingTop: 8 }, !editable && { opacity: 0.55 }, inputStyle]}
       />
     </View>
   )
