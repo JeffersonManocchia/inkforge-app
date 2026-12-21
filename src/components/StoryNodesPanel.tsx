@@ -1,4 +1,4 @@
-/** 小说节点工作台：细纲、重要内容清单（完成度）、关联章节与本地关键词检测、关联设定、大纲互转。 */
+/** 小说节点工作台：细纲、重要内容清单（完成度）、关联章节与本地关键词检测、关联设定、写作计时、大纲互转。 */
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import {
@@ -14,6 +14,8 @@ import {
   type StoryNodeLinkKind,
 } from '../core'
 import { confirmAction } from '../confirm'
+import { formatClock } from '../pomodoro'
+import { formatWritingMs, useNodeTimer } from '../nodeTimer'
 import { selectCurrentBook, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn, Chip, EmptyHint, Field, SectionTitle, Segmented } from '../ui'
@@ -37,6 +39,63 @@ function parseKeywords(raw: string): string[] {
     .split(/[,，、;；]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+}
+
+/** 节点卡上的写作时长标签：计时中的节点每秒刷新实时累计，其余只显示已结算时长。 */
+function WritingMsTag({ node, running }: { node: StoryNode; running: boolean }) {
+  const ms = useNodeTimer((s) =>
+    running && s.startedAt > 0 && s.nodeId === node.id
+      ? (node.writingMs ?? 0) + Math.max(0, s.now - s.startedAt)
+      : node.writingMs ?? 0
+  )
+  return (
+    <Text style={[styles.metaTag, running && styles.metaTagActive]}>
+      {running ? `⏱ 计时中 ${formatWritingMs(ms)}` : `已写 ${formatWritingMs(ms)}`}
+    </Text>
+  )
+}
+
+/** 工具栏汇总：各节点已结算时长 + 正在计时的实时增量。 */
+function WritingTotalTag({ base, running }: { base: number; running: boolean }) {
+  const extra = useNodeTimer((s) => (running && s.startedAt > 0 ? Math.max(0, s.now - s.startedAt) : 0))
+  const total = base + extra
+  if (total <= 0) return null
+  return <Text> · 节点累计已写 {formatWritingMs(total)}</Text>
+}
+
+/** 节点详情里的写作时长统计与开始 / 暂停计时。 */
+function NodeTimerSection({ node, onToggle }: { node: StoryNode; onToggle: () => void }) {
+  const running = useNodeTimer((s) => s.nodeId === node.id && s.startedAt > 0)
+  const totalMs = useNodeTimer((s) =>
+    s.nodeId === node.id && s.startedAt > 0
+      ? (node.writingMs ?? 0) + Math.max(0, s.now - s.startedAt)
+      : node.writingMs ?? 0
+  )
+  const sessionMs = useNodeTimer((s) =>
+    s.nodeId === node.id && s.startedAt > 0 ? Math.max(0, s.now - s.startedAt) : 0
+  )
+  return (
+    <View style={styles.timerCard} accessibilityLabel="节点写作计时">
+      <View style={styles.timerHead}>
+        <View style={{ flex: 1, marginRight: 8 }}>
+          <Text style={styles.timerTitle}>写作时长统计</Text>
+          <Text style={styles.timerTotal}>
+            累计 {formatWritingMs(totalMs)}
+            {running ? ` · 本次 ${formatClock(sessionMs)}` : ''}
+          </Text>
+        </View>
+        <Btn
+          label={running ? '暂停计时' : '开始计时写作'}
+          small
+          kind={running ? 'default' : 'primary'}
+          onPress={onToggle}
+        />
+      </View>
+      <Text style={styles.timerHint}>
+        针对该节点计时写作：开始后可切到「码字」页继续写，计时不中断；每 30 秒自动累计一次，暂停、为其它节点开始计时或切换书籍时自动结算。
+      </Text>
+    </View>
+  )
 }
 
 export function StoryNodesPanel({
@@ -72,6 +131,8 @@ export function StoryNodesPanel({
   const [filter, setFilter] = useState<StatusFilter>('all')
   const [selectedId, setSelectedId] = useState('')
   const [detailOpen, setDetailOpen] = useState(false)
+  // 只订阅「正在计时的节点 id」，每秒的实时刷新由计时标签 / 详情计时区各自订阅，避免整页重渲染
+  const runningId = useNodeTimer((s) => (s.nodeId && s.startedAt > 0 ? s.nodeId : ''))
   const [newKpText, setNewKpText] = useState('')
   const [kwDrafts, setKwDrafts] = useState<Record<string, string>>({})
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
@@ -93,6 +154,12 @@ export function StoryNodesPanel({
   }, [])
 
   useEffect(() => {
+    // 切换书籍：正在计时的节点若不属于新书，先结算并停止
+    const t = useNodeTimer.getState()
+    if (t.nodeId && t.startedAt > 0) {
+      const owner = useProject.getState().storyNodes.find((n) => n.id === t.nodeId)
+      if (!owner || owner.bookId !== currentBookId) t.pause()
+    }
     setSelectedId('')
     setDetailOpen(false)
     setDetect(null)
@@ -170,13 +237,33 @@ export function StoryNodesPanel({
   function askRemoveNode(n: StoryNode) {
     confirmAction(
       '删除小说节点',
-      `确定删除「${n.title || '未命名节点'}」吗？细纲、重要内容清单与关联设定都会删除，此操作不可撤销。`,
+      `确定删除「${n.title || '未命名节点'}」吗？细纲、重要内容清单、关联设定与写作时长都会删除，此操作不可撤销。`,
       () => {
+        const t = useNodeTimer.getState()
+        if (t.nodeId === n.id) t.stop()
         removeStoryNode(n.id)
         setDetailOpen(false)
         setSelectedId('')
       },
       { confirmLabel: '删除' }
+    )
+  }
+
+  function toggleTimer() {
+    if (!current) return
+    const t = useNodeTimer.getState()
+    const title = current.title || '未命名节点'
+    if (t.nodeId === current.id && t.startedAt > 0) {
+      t.pause()
+      say(`已暂停计时并累计到「${title}」`)
+      return
+    }
+    const prevNode = t.nodeId && t.startedAt > 0 ? nodes.find((n) => n.id === t.nodeId) : null
+    t.start(current.id)
+    say(
+      prevNode
+        ? `已结算「${prevNode.title || '未命名节点'}」并开始为当前节点计时`
+        : '开始为当前节点计时写作（切到码字页仍继续）'
     )
   }
 
@@ -235,6 +322,7 @@ export function StoryNodesPanel({
     let todo = 0
     let kpDone = 0
     let kpTotal = 0
+    let writingMs = 0
     for (const n of nodes) {
       const s = nodeStatus(n)
       if (s === 'done') done++
@@ -243,8 +331,9 @@ export function StoryNodesPanel({
       const p = nodeProgress(n)
       kpDone += p.done
       kpTotal += p.total
+      writingMs += n.writingMs ?? 0
     }
-    return { total: nodes.length, done, doing, todo, kpDone, kpTotal }
+    return { total: nodes.length, done, doing, todo, kpDone, kpTotal, writingMs }
   }, [nodes])
 
   const curProgress = current ? nodeProgress(current) : { total: 0, done: 0, pct: 0, completed: false }
@@ -316,6 +405,7 @@ export function StoryNodesPanel({
         <Text style={styles.statText}>
           共 {stats.total} 个 · 完成 {stats.done} · 进行中 {stats.doing} · 未开始 {stats.todo}
           {stats.kpTotal ? ` · 要点 ${stats.kpDone}/${stats.kpTotal}` : ''}
+          <WritingTotalTag base={stats.writingMs} running={!!runningId && nodes.some((n) => n.id === runningId)} />
         </Text>
       </View>
       <View style={styles.filterRow}>
@@ -339,6 +429,14 @@ export function StoryNodesPanel({
               const st = nodeStatus(n)
               const p = nodeProgress(n)
               const linkedCount = n.chapterIds?.length ?? 0
+              const isRunning = runningId === n.id
+              const hasMeta =
+                linkedCount > 0 ||
+                !!n.dueDate ||
+                !!n.plannedWords ||
+                n.links.length > 0 ||
+                isRunning ||
+                (n.writingMs ?? 0) > 0
               return (
                 <Pressable
                   key={n.id}
@@ -366,12 +464,15 @@ export function StoryNodesPanel({
                       {p.total ? `${p.done}/${p.total}` : p.completed ? '完成' : '—'}
                     </Text>
                   </View>
-                  <View style={styles.metaRow}>
-                    {linkedCount > 0 ? <Text style={styles.metaTag}>关联 {linkedCount} 章</Text> : null}
-                    {n.dueDate ? <Text style={styles.metaTag}>预计 {n.dueDate}</Text> : null}
-                    {n.plannedWords ? <Text style={styles.metaTag}>预计 {n.plannedWords} 字</Text> : null}
-                    {n.links.length > 0 ? <Text style={styles.metaTag}>设定 {n.links.length}</Text> : null}
-                  </View>
+                  {hasMeta ? (
+                    <View style={styles.metaRow}>
+                      {linkedCount > 0 ? <Text style={styles.metaTag}>关联 {linkedCount} 章</Text> : null}
+                      {n.dueDate ? <Text style={styles.metaTag}>预计 {n.dueDate}</Text> : null}
+                      {n.plannedWords ? <Text style={styles.metaTag}>预计 {n.plannedWords} 字</Text> : null}
+                      {n.links.length > 0 ? <Text style={styles.metaTag}>设定 {n.links.length}</Text> : null}
+                      {isRunning || (n.writingMs ?? 0) > 0 ? <WritingMsTag node={n} running={isRunning} /> : null}
+                    </View>
+                  ) : null}
                 </Pressable>
               )
             })}
@@ -710,6 +811,9 @@ export function StoryNodesPanel({
             </View>
             <Btn label="+ 添加关联设定" small onPress={submitLink} style={{ alignSelf: 'flex-start', marginBottom: 10 }} />
 
+            {/* 写作时长统计 */}
+            <NodeTimerSection node={current} onToggle={toggleTimer} />
+
             {/* 互转与删除 */}
             <View style={styles.footerActions}>
               <Btn label="转为大纲节点" small kind="primary" onPress={convertToOutline} style={{ marginRight: 6 }} />
@@ -768,6 +872,19 @@ const styles = StyleSheet.create({
     marginBottom: 2,
     overflow: 'hidden',
   },
+  metaTagActive: { color: colors.accent, backgroundColor: colors.accentSoft, fontWeight: '600' },
+  timerCard: {
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    padding: 9,
+    marginBottom: 10,
+  },
+  timerHead: { flexDirection: 'row', alignItems: 'center' },
+  timerTitle: { fontSize: 13, fontWeight: '600', color: colors.text },
+  timerTotal: { fontSize: 12, color: colors.accent, fontWeight: '600', marginTop: 3 },
+  timerHint: { fontSize: 11, color: colors.textDim, lineHeight: 16, marginTop: 6 },
   notice: {
     backgroundColor: colors.accentSoft,
     borderRadius: radius.sm,
