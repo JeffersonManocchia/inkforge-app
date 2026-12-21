@@ -7,6 +7,8 @@ import { useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn, EmptyHint, Field, SectionTitle, Segmented } from '../ui'
 import { Sheet } from '../components/Sheet'
+import { StoryNodesPanel } from '../components/StoryNodesPanel'
+import { notice } from '../confirm'
 
 const BRANCH_COLORS = ['#4f7cff', '#e05a5a', '#3aa675', '#b06ad4', '#d99a2b', '#2c9bb5']
 
@@ -38,8 +40,10 @@ export function OutlineScreen() {
   const removeOutline = useProject((s) => s.removeOutline)
   const toggleOutline = useProject((s) => s.toggleOutline)
   const setAllCollapsed = useProject((s) => s.setAllOutlineCollapsed)
+  const convertOutlineToStoryNode = useProject((s) => s.convertOutlineToStoryNode)
 
-  const [mode, setMode] = useState<'outline' | 'mindmap'>('outline')
+  const [mode, setMode] = useState<'outline' | 'mindmap' | 'nodes'>('outline')
+  const [openNodeId, setOpenNodeId] = useState('')
   const [detailId, setDetailId] = useState('')
   const [detailOpen, setDetailOpen] = useState(false)
   const [renameId, setRenameId] = useState('')
@@ -161,22 +165,27 @@ export function OutlineScreen() {
         <Segmented
           options={[
             { value: 'outline', label: '大纲' },
-            { value: 'mindmap', label: '思维导图' },
+            { value: 'mindmap', label: '导图' },
+            { value: 'nodes', label: '小说节点' },
           ]}
           value={mode}
           onChange={setMode}
         />
       </View>
-      <View style={styles.toolbar}>
-        <Btn label="+ 根节点" small kind="primary" onPress={addRoot} style={{ marginRight: 6 }} />
-        <Btn label="全部展开" small onPress={() => setAllCollapsed(false)} style={{ marginRight: 6 }} />
-        <Btn label="全部收起" small onPress={() => setAllCollapsed(true)} />
-        <Text style={styles.tip}>
-          {mode === 'mindmap' ? '单击节点看详情 · 双击直接改名 · 右侧角标展开/收起' : '点击节点编辑 · 点击箭头折叠展开'}
-        </Text>
-      </View>
+      {mode !== 'nodes' ? (
+        <View style={styles.toolbar}>
+          <Btn label="+ 根节点" small kind="primary" onPress={addRoot} style={{ marginRight: 6 }} />
+          <Btn label="全部展开" small onPress={() => setAllCollapsed(false)} style={{ marginRight: 6 }} />
+          <Btn label="全部收起" small onPress={() => setAllCollapsed(true)} />
+          <Text style={styles.tip}>
+            {mode === 'mindmap' ? '单击节点看详情 · 双击直接改名 · 右侧角标展开/收起' : '点击节点编辑 · 点击箭头折叠展开'}
+          </Text>
+        </View>
+      ) : null}
 
-      {mode === 'outline' ? (
+      {mode === 'nodes' ? (
+        <StoryNodesPanel openNodeId={openNodeId} onConsumedOpenNode={() => setOpenNodeId('')} />
+      ) : mode === 'outline' ? (
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: spacing.md, paddingTop: 4 }}>
           {flatRows.map(({ node, depth, hasChildren }) => (
             <View
@@ -317,6 +326,22 @@ export function OutlineScreen() {
               />
             </View>
             <View style={{ height: 8 }} />
+            <Btn
+              label="转为小说节点"
+              kind="primary"
+              onPress={() => {
+                const r = convertOutlineToStoryNode(detailNode.id)
+                if (r.node) {
+                  setDetailOpen(false)
+                  setMode('nodes')
+                  setOpenNodeId(r.node.id)
+                  if (r.existed) notice('该大纲节点已转换过', '已为你打开对应的小说节点，未重复创建。')
+                } else if (!r.ok) {
+                  notice('转换失败', r.error || '请稍后再试')
+                }
+              }}
+              style={{ marginBottom: 8 }}
+            />
             <Btn label="完成" onPress={() => setDetailOpen(false)} />
           </>
         ) : null}
