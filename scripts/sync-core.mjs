@@ -28,6 +28,10 @@ const modules = [
   'characters/importance',
   'characters/graph',
   'stats/counter',
+  'stats/forecast',
+  'sensitive',
+  'pinyin',
+  'proofread',
   'sync/adapter',
 ]
 

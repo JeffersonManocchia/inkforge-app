@@ -13,13 +13,16 @@ import {
   type ScrollViewInstance,
   type TextInputInstance,
 } from 'react-native'
-import { countChineseWords, type ChapterVersion, type Volume } from '../core'
+import { BUILTIN_SENSITIVE_WORDS, countChineseWords, scanSensitive, type ChapterVersion, type Volume } from '../core'
 import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn, Chip, EmptyHint, Field, SectionTitle } from '../ui'
 import { Sheet } from '../components/Sheet'
 import { SideDrawer } from '../components/SideDrawer'
 import { BookShelfSheet } from '../components/BookShelfSheet'
+import { ChecksSheet } from '../components/ChecksSheet'
+import { FeeSheet } from '../components/FeeSheet'
+import { buildProofItems, collectCharacterNames } from '../review'
 import { confirmAction, notice } from '../confirm'
 
 function fmtTime(ts: number) {
@@ -53,6 +56,8 @@ export function WritingScreen() {
   const pushVersion = useProject((s) => s.pushVersion)
   const restoreVersion = useProject((s) => s.restoreVersion)
   const deleteVersion = useProject((s) => s.deleteVersion)
+  const allCharacters = useProject((s) => s.characters)
+  const sensitiveWords = useProject((s) => s.sensitiveWords)
 
   const book = useMemo(() => selectCurrentBook({ books, currentBookId }), [books, currentBookId])
   const chapter = useMemo(
@@ -65,6 +70,8 @@ export function WritingScreen() {
   const [shelfOpen, setShelfOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [findOpen, setFindOpen] = useState(false)
+  const [checksOpen, setChecksOpen] = useState(false)
+  const [feeOpen, setFeeOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const [replaceText, setReplaceText] = useState('')
   const [chapterBase, setChapterBase] = useState(0)
@@ -150,6 +157,23 @@ export function WritingScreen() {
       0
     )
   }, [book])
+
+  // 检查入口计数：仅在非编辑态扫描（打字过程中不重算，退出编辑 / 改字 / 切章后再更新），避免长章节击键卡顿
+  const [scanText, setScanText] = useState('')
+  useEffect(() => {
+    if (editing) return
+    setScanText(chapter?.content ?? '')
+  }, [chapter?.content, editing])
+  const characterNames = useMemo(() => collectCharacterNames(allCharacters, currentBookId), [allCharacters, currentBookId])
+  const proofCount = useMemo(
+    () => buildProofItems(scanText, characterNames).length,
+    [scanText, characterNames]
+  )
+  const sensitiveHitCount = useMemo(() => {
+    const words = Array.from(new Set([...BUILTIN_SENSITIVE_WORDS, ...sensitiveWords]))
+    return scanSensitive(scanText, words).total
+  }, [scanText, sensitiveWords])
+  const checkCount = proofCount + sensitiveHitCount
 
   useEffect(() => {
     setChapterBase(countChineseWords(chapter?.content ?? ''))
@@ -551,6 +575,7 @@ export function WritingScreen() {
               : ''}
           </Text>
         </Pressable>
+        <Btn label="稿费" small onPress={() => setFeeOpen(true)} style={{ marginRight: 6 }} />
         <Btn label="目录" small onPress={() => setCatalogOpen(true)} style={{ marginRight: 6 }} />
         <Btn label="查找" small onPress={() => setFindOpen(true)} />
       </View>
@@ -565,6 +590,16 @@ export function WritingScreen() {
         />
         <Pressable onPress={() => setHistoryOpen(true)} hitSlop={8} style={styles.historyBtn}>
           <Text style={styles.historyBtnText}>历史{versions.length ? ` ${versions.length}` : ''}</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setChecksOpen(true)}
+          hitSlop={8}
+          style={styles.historyBtn}
+          accessibilityLabel="正文检查"
+        >
+          <Text style={[styles.historyBtnText, checkCount > 0 && { color: colors.danger }]}>
+            检查{checkCount > 0 ? ` ${checkCount}` : ''}
+          </Text>
         </Pressable>
         <Text style={styles.chapterWords}>{chapterWords} 字</Text>
       </View>
@@ -736,6 +771,10 @@ export function WritingScreen() {
       </SideDrawer>
 
       <BookShelfSheet visible={shelfOpen} onClose={() => setShelfOpen(false)} />
+
+      <ChecksSheet visible={checksOpen} onClose={() => setChecksOpen(false)} />
+
+      <FeeSheet visible={feeOpen} onClose={() => setFeeOpen(false)} />
 
       {/* 时光机（本章历史版本） */}
       <Sheet visible={historyOpen} title="时光机（本章）" onClose={() => setHistoryOpen(false)}>

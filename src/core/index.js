@@ -10,3 +10,8 @@ export * from './characters/importance.js'
 export * from './characters/graph.js'
 export * from './stats/counter.js'
 export * from './sync/adapter.js'
+
+export * from './sensitive.js'
+export * from './pinyin.js'
+export * from './proofread.js'
+export * from './stats/forecast.js'
