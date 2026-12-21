@@ -31,6 +31,8 @@ import { BookShelfSheet } from '../components/BookShelfSheet'
 import { ChecksSheet } from '../components/ChecksSheet'
 import { FeeSheet } from '../components/FeeSheet'
 import { StatsSheet } from '../components/StatsSheet'
+import { LockBar, LockSheet } from '../components/LockSheet'
+import { useLock } from '../lock'
 import { buildProofItems, collectCharacterNames } from '../review'
 import { confirmAction, notice } from '../confirm'
 
@@ -80,6 +82,15 @@ export function WritingScreen() {
   const [checksOpen, setChecksOpen] = useState(false)
   const [feeOpen, setFeeOpen] = useState(false)
   const [statsOpen, setStatsOpen] = useState(false)
+  const [lockOpen, setLockOpen] = useState(false)
+  const lockActive = useLock((s) => s.active)
+  const handlePickFromCatalog = useCallback(
+    (id: string) => {
+      selectChapter(id)
+      setCatalogOpen(false)
+    },
+    [selectChapter]
+  )
   const [findText, setFindText] = useState('')
   const [replaceText, setReplaceText] = useState('')
   const [chapterBase, setChapterBase] = useState(0)
@@ -606,7 +617,17 @@ export function WritingScreen() {
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <Pressable style={{ flex: 1, marginRight: 6 }} onPress={() => setShelfOpen(true)} accessibilityLabel="切换书籍">
+        <Pressable
+          style={{ flex: 1, marginRight: 6 }}
+          onPress={() => {
+            if (lockActive) {
+              notice('强制锁定中', '完成本次强制锁定或放弃后才能切换书籍。')
+              return
+            }
+            setShelfOpen(true)
+          }}
+          accessibilityLabel="切换书籍"
+        >
           <Text style={styles.bookTitle} numberOfLines={1}>
             {book?.title ?? '未命名作品'} <Text style={styles.bookCaret}>▾</Text>
           </Text>
@@ -617,9 +638,17 @@ export function WritingScreen() {
               : ''}
           </Text>
         </Pressable>
-        <Btn label="统计" small onPress={openStats} style={{ marginRight: 6 }} />
-        <Btn label="稿费" small onPress={() => setFeeOpen(true)} style={{ marginRight: 6 }} />
-        <Btn label="目录" small onPress={() => setCatalogOpen(true)} style={{ marginRight: 6 }} />
+        <Pressable
+          onPress={() => setLockOpen(true)}
+          style={[styles.lockBtn, lockActive && styles.lockBtnActive]}
+          accessibilityRole="button"
+          accessibilityLabel={lockActive ? '强制锁定中' : '强制锁定'}
+        >
+          <Text style={{ fontSize: 14 }}>{lockActive ? '🔒' : '🔓'}</Text>
+        </Pressable>
+        <Btn label="统计" small onPress={openStats} style={{ marginRight: 4 }} />
+        <Btn label="稿费" small onPress={() => setFeeOpen(true)} style={{ marginRight: 4 }} />
+        <Btn label="目录" small onPress={() => setCatalogOpen(true)} style={{ marginRight: 4 }} />
         <Btn label="查找" small onPress={() => setFindOpen(true)} />
       </View>
 
@@ -655,6 +684,8 @@ export function WritingScreen() {
           <Btn label="一键排版" small kind="primary" onPress={() => formatCurrent()} style={{ marginLeft: 2 }} />
         </ScrollView>
       </View>
+
+      <LockBar chapterWords={chapterWords} onOpen={() => setLockOpen(true)} />
 
       <View style={styles.editorBox} onLayout={onEditorLayout}>
         <ScrollView
@@ -774,10 +805,8 @@ export function WritingScreen() {
         <CatalogPanel
           book={book}
           currentChapterId={currentChapterId}
-          onPickChapter={(id) => {
-            selectChapter(id)
-            setCatalogOpen(false)
-          }}
+          locked={lockActive}
+          onPickChapter={handlePickFromCatalog}
         />
       </SideDrawer>
 
@@ -788,6 +817,8 @@ export function WritingScreen() {
       <FeeSheet visible={feeOpen} onClose={() => setFeeOpen(false)} />
 
       <StatsSheet visible={statsOpen} onClose={() => setStatsOpen(false)} />
+
+      <LockSheet visible={lockOpen} onClose={() => setLockOpen(false)} />
 
       {/* 时光机（本章历史版本） */}
       <Sheet visible={historyOpen} title="时光机（本章）" onClose={() => setHistoryOpen(false)}>
@@ -847,6 +878,18 @@ const styles = StyleSheet.create({
   bookTitle: { fontSize: 18, fontWeight: '700', color: colors.text },
   bookCaret: { fontSize: 12, color: colors.textDim, fontWeight: '400' },
   bookMeta: { fontSize: 11, color: colors.textDim, marginTop: 2 },
+  lockBtn: {
+    width: 32,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 7,
+    backgroundColor: colors.panel,
+    marginRight: 4,
+  },
+  lockBtnActive: { borderColor: colors.accent, backgroundColor: colors.accentSoft },
   historyBtn: {
     paddingHorizontal: 8,
     paddingVertical: 4,

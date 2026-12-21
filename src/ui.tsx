@@ -20,6 +20,7 @@ export function Btn({
   disabled,
   small,
   style,
+  accessibilityLabel,
 }: {
   label: string
   onPress?: () => void
@@ -27,6 +28,7 @@ export function Btn({
   disabled?: boolean
   small?: boolean
   style?: StyleProp<ViewStyle>
+  accessibilityLabel?: string
 }) {
   const bg =
     kind === 'primary' ? colors.accent : kind === 'danger' ? colors.danger : kind === 'ghost' ? 'transparent' : colors.panel
@@ -35,6 +37,8 @@ export function Btn({
     <Pressable
       onPress={onPress}
       disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       style={({ pressed }) => [
         styles.btn,
         small && styles.btnSmall,
