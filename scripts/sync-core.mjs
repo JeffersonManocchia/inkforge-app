@@ -26,6 +26,7 @@ const modules = [
   'names/generator',
   'outline/tree',
   'outline/chapterNumber',
+  'outline/storyNodes',
   'characters/importance',
   'characters/graph',
   'stats/counter',

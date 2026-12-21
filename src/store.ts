@@ -12,6 +12,8 @@ import {
   countChineseWords,
   formatChapterTitle,
   generateNameBatch,
+  outlineToStoryDraft,
+  storyNodeToOutlineDraft,
   type Book,
   type Chapter,
   type ChapterNumberStyle,
@@ -26,6 +28,10 @@ import {
   type OutlineNode,
   type PomodoroSettings,
   type ProjectData,
+  type StoryNode,
+  type StoryNodeKeyPoint,
+  type StoryNodeLink,
+  type StoryNodeLinkKind,
   type Volume,
   type WritingSession,
 } from './core'
@@ -139,6 +145,68 @@ export function todayKey(ts: number = Date.now()): string {
   return `${d.getFullYear()}-${m}-${day}`
 }
 
+const LINK_KINDS: StoryNodeLinkKind[] = ['foreshadow', 'prop', 'character', 'faction', 'other']
+
+/** 清洗本地保存的小说节点（含旧版 chapterId 单选关联迁移为 chapterIds）。 */
+function sanitizeStoryNodes(saved?: StoryNode[]): StoryNode[] {
+  if (!Array.isArray(saved)) return []
+  const out: StoryNode[] = []
+  saved.forEach((raw, idx) => {
+    if (!raw || typeof raw.id !== 'string' || typeof raw.bookId !== 'string') return
+    const keyPoints: StoryNodeKeyPoint[] = Array.isArray(raw.keyPoints)
+      ? raw.keyPoints
+          .filter((k) => k && typeof k.id === 'string' && typeof k.text === 'string')
+          .map((k) => ({
+            id: k.id,
+            text: k.text,
+            ...(Array.isArray(k.keywords) && k.keywords.length
+              ? { keywords: k.keywords.filter((w) => typeof w === 'string') }
+              : {}),
+            done: !!k.done,
+            ...(k.done && Number.isFinite(k.doneAt) ? { doneAt: k.doneAt } : {}),
+          }))
+      : []
+    const links: StoryNodeLink[] = Array.isArray(raw.links)
+      ? raw.links
+          .filter((l) => l && typeof l.id === 'string' && typeof l.name === 'string')
+          .map((l) => ({
+            id: l.id,
+            kind: LINK_KINDS.includes(l.kind) ? l.kind : 'other',
+            name: l.name,
+            ...(typeof l.note === 'string' && l.note ? { note: l.note } : {}),
+            ...(l.kind === 'foreshadow' ? { resolved: !!l.resolved } : {}),
+          }))
+      : []
+    let chapterIds: string[] = Array.isArray(raw.chapterIds)
+      ? raw.chapterIds.filter((id) => typeof id === 'string' && !!id)
+      : []
+    if (!chapterIds.length && typeof raw.chapterId === 'string' && raw.chapterId) chapterIds = [raw.chapterId]
+    const node: StoryNode = {
+      id: raw.id,
+      bookId: raw.bookId,
+      ...(typeof raw.volumeId === 'string' && raw.volumeId ? { volumeId: raw.volumeId } : {}),
+      title: typeof raw.title === 'string' ? raw.title : '未命名节点',
+      summary: typeof raw.summary === 'string' ? raw.summary : '',
+      keyPoints,
+      links,
+      order: Number.isFinite(raw.order) ? raw.order : idx,
+      createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
+      updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
+      ...(raw.manualDone ? { manualDone: true } : {}),
+      ...(typeof raw.dueDate === 'string' && raw.dueDate ? { dueDate: raw.dueDate } : {}),
+      ...(chapterIds.length ? { chapterIds: Array.from(new Set(chapterIds)) } : {}),
+      ...(typeof raw.sourceOutlineId === 'string' && raw.sourceOutlineId ? { sourceOutlineId: raw.sourceOutlineId } : {}),
+      ...(Number.isFinite(raw.plannedWords) && raw.plannedWords && raw.plannedWords > 0
+        ? { plannedWords: Math.round(raw.plannedWords) }
+        : {}),
+      ...(Number.isFinite(raw.writingMs) && raw.writingMs && raw.writingMs > 0 ? { writingMs: Math.round(raw.writingMs) } : {}),
+      ...(Array.isArray(raw.tags) && raw.tags.length ? { tags: raw.tags.filter((t) => typeof t === 'string') } : {}),
+    }
+    out.push(node)
+  })
+  return out
+}
+
 export interface MobileProjectData extends ProjectData {
   currentBookId?: string
   currentChapterId?: string
@@ -152,6 +220,7 @@ interface AppState {
   characters: Character[]
   relations: CharacterRelation[]
   outlines: OutlineNode[]
+  storyNodes: StoryNode[]
   history: ChapterVersion[]
   inspirations: InspirationNote[]
   presets: FormatPreset[]
@@ -201,6 +270,30 @@ interface AppState {
   toggleOutline: (id: string) => void
   setAllOutlineCollapsed: (collapsed: boolean) => void
 
+  addStoryNode: (input?: {
+    title?: string
+    summary?: string
+    volumeId?: string | null
+    chapterIds?: string[]
+    sourceOutlineId?: string
+  }) => StoryNode | null
+  updateStoryNode: (
+    id: string,
+    patch: Partial<Pick<StoryNode, 'title' | 'summary' | 'volumeId' | 'dueDate' | 'chapterIds' | 'plannedWords' | 'manualDone' | 'tags' | 'order'>>
+  ) => void
+  removeStoryNode: (id: string) => void
+  addKeyPoint: (nodeId: string, text: string, keywords?: string[]) => StoryNodeKeyPoint | null
+  updateKeyPoint: (nodeId: string, kpId: string, patch: Partial<Pick<StoryNodeKeyPoint, 'text' | 'keywords' | 'done'>>) => void
+  removeKeyPoint: (nodeId: string, kpId: string) => void
+  setStoryNodeCompleted: (nodeId: string, done: boolean) => void
+  markKeyPointsDone: (nodeId: string, kpIds: string[]) => void
+  addNodeLink: (nodeId: string, kind: StoryNodeLinkKind, name: string, note?: string) => StoryNodeLink | null
+  updateNodeLink: (nodeId: string, linkId: string, patch: Partial<Pick<StoryNodeLink, 'kind' | 'name' | 'note' | 'resolved'>>) => void
+  removeNodeLink: (nodeId: string, linkId: string) => void
+  addNodeWritingMs: (nodeId: string, ms: number) => void
+  convertOutlineToStoryNode: (outlineId: string) => { ok: boolean; existed?: boolean; node?: StoryNode; error?: string }
+  convertStoryNodeToOutline: (nodeId: string) => { ok: boolean; existed?: boolean; outline?: OutlineNode; error?: string }
+
   pushVersion: (chapterId: string, label: string) => ChapterVersion | null
   restoreVersion: (versionId: string) => boolean
   deleteVersion: (versionId: string) => void
@@ -231,6 +324,7 @@ function serialize(s: AppState): MobileProjectData {
     characters: s.characters,
     relations: s.relations,
     outlines: s.outlines.map(({ children: _children, ...n }) => n as OutlineNode),
+    storyNodes: s.storyNodes,
     sessions: s.sessions,
     history: s.history,
     inspirations: s.inspirations,
@@ -271,6 +365,7 @@ export const useProject = create<AppState>((set, get) => {
     characters: [],
     relations: [],
     outlines: [],
+    storyNodes: [],
     history: [],
     inspirations: [],
     presets: mergePresets(),
@@ -299,6 +394,7 @@ export const useProject = create<AppState>((set, get) => {
             characters: d.characters ?? [],
             relations: d.relations ?? [],
             outlines: (d.outlines ?? []).map((n) => ({ ...n, children: [] })),
+            storyNodes: sanitizeStoryNodes(d.storyNodes),
             history: d.history ?? [],
             inspirations: d.inspirations ?? [],
             presets: mergePresets(d.presets),
@@ -326,6 +422,7 @@ export const useProject = create<AppState>((set, get) => {
         characters: [],
         relations: [],
         outlines: [],
+        storyNodes: [],
         history: [],
         inspirations: [],
         presets: mergePresets(),
@@ -420,6 +517,7 @@ export const useProject = create<AppState>((set, get) => {
         characters: s.characters.filter((x) => x.bookId !== bookId),
         relations: s.relations.filter((x) => x.bookId !== bookId),
         outlines: s.outlines.filter((x) => x.bookId !== bookId),
+        storyNodes: s.storyNodes.filter((x) => x.bookId !== bookId),
         history: s.history.filter((x) => x.bookId !== bookId),
         inspirations: s.inspirations.filter((x) => x.bookId !== bookId),
       }
@@ -704,6 +802,271 @@ export const useProject = create<AppState>((set, get) => {
       afterChange({
         outlines: s.outlines.map((n) => (n.bookId === s.currentBookId ? { ...n, collapsed } : n)),
       })
+    },
+
+    addStoryNode(input) {
+      const s = get()
+      const book = s.books.find((b) => b.id === s.currentBookId)
+      if (!book) return null
+      const curChapter = book.volumes.flatMap((v) => v.chapters).find((c) => c.id === s.currentChapterId)
+      let volumeId: string | undefined
+      if (input && 'volumeId' in input) {
+        volumeId = input.volumeId && book.volumes.some((v) => v.id === input.volumeId) ? input.volumeId : undefined
+      } else {
+        volumeId = curChapter?.volumeId
+      }
+      const sameGroup = s.storyNodes.filter((n) => n.bookId === book.id && (n.volumeId ?? '') === (volumeId ?? ''))
+      const order = sameGroup.reduce((m, n) => Math.max(m, n.order), -1) + 1
+      const now = Date.now()
+      const count = s.storyNodes.filter((n) => n.bookId === book.id).length
+      const chapterIds = Array.from(
+        new Set((input?.chapterIds ?? []).filter((id) => book.volumes.some((v) => v.chapters.some((c) => c.id === id))))
+      )
+      const node: StoryNode = {
+        id: uid('sn'),
+        bookId: book.id,
+        ...(volumeId ? { volumeId } : {}),
+        title: input?.title?.trim() || `新节点 ${count + 1}`,
+        summary: input?.summary ?? '',
+        keyPoints: [],
+        links: [],
+        order,
+        ...(chapterIds.length ? { chapterIds } : {}),
+        ...(input?.sourceOutlineId ? { sourceOutlineId: input.sourceOutlineId } : {}),
+        createdAt: now,
+        updatedAt: now,
+      }
+      afterChange({ storyNodes: [...s.storyNodes, node] })
+      return node
+    },
+
+    updateStoryNode(id, patch) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === id)
+      if (!target) return
+      const book = s.books.find((b) => b.id === target.bookId)
+      const n: StoryNode = { ...target }
+      if ('volumeId' in patch) {
+        if (patch.volumeId && book?.volumes.some((v) => v.id === patch.volumeId)) n.volumeId = patch.volumeId
+        else delete n.volumeId
+      }
+      if ('chapterIds' in patch) {
+        const valid = new Set((book?.volumes ?? []).flatMap((v) => v.chapters.map((c) => c.id)))
+        const ids = Array.from(new Set((Array.isArray(patch.chapterIds) ? patch.chapterIds : []).filter((cid) => valid.has(cid))))
+        if (ids.length) n.chapterIds = ids
+        else delete n.chapterIds
+      }
+      if ('dueDate' in patch) {
+        if (patch.dueDate && patch.dueDate.trim()) n.dueDate = patch.dueDate.trim()
+        else delete n.dueDate
+      }
+      if (patch.title !== undefined) n.title = patch.title
+      if (patch.summary !== undefined) n.summary = patch.summary
+      if (patch.plannedWords !== undefined) {
+        const w = Math.floor(Number(patch.plannedWords))
+        if (w > 0) n.plannedWords = w
+        else delete n.plannedWords
+      }
+      if (patch.manualDone !== undefined) {
+        if (patch.manualDone) n.manualDone = true
+        else delete n.manualDone
+      }
+      if (patch.tags !== undefined) n.tags = patch.tags
+      if (patch.order !== undefined) n.order = patch.order
+      n.updatedAt = Date.now()
+      afterChange({ storyNodes: s.storyNodes.map((x) => (x.id === id ? n : x)) })
+    },
+
+    removeStoryNode(id) {
+      const s = get()
+      const next = s.storyNodes.filter((n) => n.id !== id)
+      if (next.length === s.storyNodes.length) return
+      afterChange({ storyNodes: next })
+    },
+
+    addKeyPoint(nodeId, text, keywords) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      const t = text.trim()
+      if (!target || !t) return null
+      const kws = (keywords ?? []).map((k) => k.trim()).filter(Boolean)
+      const kp: StoryNodeKeyPoint = { id: uid('kp'), text: t, done: false, ...(kws.length ? { keywords: kws } : {}) }
+      const n: StoryNode = { ...target, keyPoints: [...target.keyPoints, kp], updatedAt: Date.now() }
+      if (n.manualDone) delete n.manualDone
+      afterChange({ storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? n : x)) })
+      return kp
+    },
+
+    updateKeyPoint(nodeId, kpId, patch) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target) return
+      let changed = false
+      const keyPoints = target.keyPoints.map((kp) => {
+        if (kp.id !== kpId) return kp
+        changed = true
+        const next: StoryNodeKeyPoint = { ...kp }
+        if (patch.text !== undefined) next.text = patch.text
+        if (patch.keywords !== undefined) {
+          const kws = patch.keywords.map((k) => k.trim()).filter(Boolean)
+          if (kws.length) next.keywords = kws
+          else delete next.keywords
+        }
+        if (patch.done !== undefined) {
+          next.done = !!patch.done
+          if (next.done) next.doneAt = Date.now()
+          else delete next.doneAt
+        }
+        return next
+      })
+      if (!changed) return
+      const n: StoryNode = { ...target, keyPoints, updatedAt: Date.now() }
+      afterChange({ storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? n : x)) })
+    },
+
+    removeKeyPoint(nodeId, kpId) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target) return
+      const keyPoints = target.keyPoints.filter((k) => k.id !== kpId)
+      if (keyPoints.length === target.keyPoints.length) return
+      afterChange({
+        storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? { ...target, keyPoints, updatedAt: Date.now() } : x)),
+      })
+    },
+
+    setStoryNodeCompleted(nodeId, done) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target) return
+      const n: StoryNode = { ...target, updatedAt: Date.now() }
+      if (target.keyPoints.length > 0) {
+        n.keyPoints = target.keyPoints.map((kp) => {
+          if (done) return { ...kp, done: true, doneAt: Date.now() }
+          const { doneAt: _doneAt, ...rest } = kp
+          return { ...rest, done: false }
+        })
+      } else if (done) {
+        n.manualDone = true
+      } else {
+        delete n.manualDone
+      }
+      afterChange({ storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? n : x)) })
+    },
+
+    markKeyPointsDone(nodeId, kpIds) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target || !kpIds.length) return
+      const ids = new Set(kpIds)
+      const now = Date.now()
+      let changed = false
+      const keyPoints = target.keyPoints.map((kp) => {
+        if (!ids.has(kp.id) || kp.done) return kp
+        changed = true
+        return { ...kp, done: true, doneAt: now }
+      })
+      if (!changed) return
+      afterChange({
+        storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? { ...target, keyPoints, updatedAt: now } : x)),
+      })
+    },
+
+    addNodeLink(nodeId, kind, name, note) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      const t = name.trim()
+      if (!target || !t) return null
+      const link: StoryNodeLink = { id: uid('nl'), kind, name: t }
+      if (note?.trim()) link.note = note.trim()
+      if (kind === 'foreshadow') link.resolved = false
+      const n: StoryNode = { ...target, links: [...target.links, link], updatedAt: Date.now() }
+      afterChange({ storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? n : x)) })
+      return link
+    },
+
+    updateNodeLink(nodeId, linkId, patch) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target) return
+      let changed = false
+      const links = target.links.map((l) => {
+        if (l.id !== linkId) return l
+        changed = true
+        const next: StoryNodeLink = { ...l, ...patch }
+        if (!next.note) delete next.note
+        if (next.kind !== 'foreshadow') delete next.resolved
+        return next
+      })
+      if (!changed) return
+      afterChange({
+        storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? { ...target, links, updatedAt: Date.now() } : x)),
+      })
+    },
+
+    removeNodeLink(nodeId, linkId) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target) return
+      const links = target.links.filter((l) => l.id !== linkId)
+      if (links.length === target.links.length) return
+      afterChange({
+        storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? { ...target, links, updatedAt: Date.now() } : x)),
+      })
+    },
+
+    addNodeWritingMs(nodeId, ms) {
+      const s = get()
+      const target = s.storyNodes.find((n) => n.id === nodeId)
+      if (!target || !(ms > 0)) return
+      const n: StoryNode = { ...target, writingMs: (target.writingMs ?? 0) + Math.round(ms) }
+      afterChange({ storyNodes: s.storyNodes.map((x) => (x.id === nodeId ? n : x)) })
+    },
+
+    convertOutlineToStoryNode(outlineId) {
+      const s = get()
+      const book = s.books.find((b) => b.id === s.currentBookId)
+      if (!book) return { ok: false, error: '请先打开一本书' }
+      const outline = s.outlines.find((n) => n.id === outlineId && n.bookId === book.id)
+      if (!outline) return { ok: false, error: '未找到对应的大纲节点' }
+      const existed = s.storyNodes.find((n) => n.bookId === book.id && n.sourceOutlineId === outlineId)
+      if (existed) return { ok: false, existed: true, node: existed }
+      const draft = outlineToStoryDraft(outline)
+      const node = get().addStoryNode({
+        title: draft.title,
+        summary: draft.summary,
+        volumeId: null,
+        sourceOutlineId: outlineId,
+      })
+      if (!node) return { ok: false, error: '创建小说节点失败' }
+      return { ok: true, node }
+    },
+
+    convertStoryNodeToOutline(nodeId) {
+      const s = get()
+      const book = s.books.find((b) => b.id === s.currentBookId)
+      if (!book) return { ok: false, error: '请先打开一本书' }
+      const node = s.storyNodes.find((n) => n.id === nodeId && n.bookId === book.id)
+      if (!node) return { ok: false, error: '未找到对应的小说节点' }
+      const existed = s.outlines.find((n) => n.bookId === book.id && n.sourceStoryNodeId === nodeId)
+      if (existed) return { ok: false, existed: true, outline: existed }
+      const draft = storyNodeToOutlineDraft(node)
+      const roots = s.outlines.filter((n) => n.parentId === null && n.bookId === book.id)
+      const order = roots.reduce((m, n) => Math.max(m, n.order + 1), 0)
+      const outline: OutlineNode = {
+        id: uid('o'),
+        bookId: book.id,
+        parentId: null,
+        title: draft.title,
+        content: draft.content,
+        order,
+        collapsed: false,
+        colorIndex: order % 6,
+        children: [],
+        sourceStoryNodeId: nodeId,
+      }
+      afterChange({ outlines: [...s.outlines, outline] })
+      return { ok: true, outline }
     },
 
     pushVersion(chapterId, label) {

@@ -19,15 +19,14 @@ import {
   StatsTracker,
   countChineseWords,
   scanSensitive,
-  type ChapterNumberStyle,
   type ChapterVersion,
-  type Volume,
 } from '../core'
 import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
-import { Btn, Chip, EmptyHint, Field, SectionTitle, Segmented } from '../ui'
+import { Btn, Chip, EmptyHint, Field, SectionTitle } from '../ui'
 import { Sheet } from '../components/Sheet'
 import { SideDrawer } from '../components/SideDrawer'
+import { CatalogPanel } from '../components/CatalogPanel'
 import { BookShelfSheet } from '../components/BookShelfSheet'
 import { ChecksSheet } from '../components/ChecksSheet'
 import { FeeSheet } from '../components/FeeSheet'
@@ -56,12 +55,6 @@ export function WritingScreen() {
   const updateContent = useProject((s) => s.updateContent)
   const setPresetId = useProject((s) => s.setPresetId)
   const formatCurrent = useProject((s) => s.formatCurrent)
-  const addVolume = useProject((s) => s.addVolume)
-  const renameVolume = useProject((s) => s.renameVolume)
-  const deleteVolume = useProject((s) => s.deleteVolume)
-  const chapterNumberStyle = useProject((s) => s.chapterNumberStyle)
-  const setChapterNumberStyle = useProject((s) => s.setChapterNumberStyle)
-  const addChapter = useProject((s) => s.addChapter)
   const addSession = useProject((s) => s.addSession)
   const renameChapter = useProject((s) => s.renameChapter)
   const deleteChapter = useProject((s) => s.deleteChapter)
@@ -387,19 +380,6 @@ export function WritingScreen() {
   function openStats() {
     if (editingRef.current) finishEdit()
     setStatsOpen(true)
-  }
-
-  function onDeleteVolume(v: Volume) {
-    const n = v.chapters.length
-    const name = v.title.trim() || '未命名卷'
-    const msg =
-      n > 0
-        ? `删除卷「${name}」会同时删除其中 ${n} 章（含正文），此操作不可撤销。`
-        : `确定删除卷「${name}」吗？`
-    confirmAction('删除卷', msg, () => {
-      const ok = deleteVolume(v.id)
-      if (!ok) notice('无法删除', '至少需要保留一卷。')
-    })
   }
 
   // 按点击位置推算字符下标：逐字模拟换行与折行（真实处理短段落换行，避免按「每行固定字数 × 行号」估算时段落越多偏差越大、落到文末）
@@ -789,84 +769,16 @@ export function WritingScreen() {
         )}
       </View>
 
-      {/* 目录：右侧滑出抽屉 */}
+      {/* 目录：右侧滑出抽屉（卷可折叠，默认只展开当前章所在卷） */}
       <SideDrawer visible={catalogOpen} title="目录" onClose={() => setCatalogOpen(false)}>
-        <View style={styles.rowBetween}>
-          <Text style={styles.dim}>共 {book?.volumes.length ?? 0} 卷</Text>
-          <Btn label="+ 新建卷" small kind="primary" onPress={() => addVolume()} />
-        </View>
-        <View style={styles.styleRow}>
-          <Text style={styles.dim}>新章编号</Text>
-          <View style={{ flex: 1, marginLeft: 8 }}>
-            <Segmented<ChapterNumberStyle>
-              options={[
-                { value: 'cn', label: '中文 第一章' },
-                { value: 'arabic', label: '阿拉伯 第1章' },
-              ]}
-              value={chapterNumberStyle}
-              onChange={(v) => setChapterNumberStyle(v)}
-            />
-          </View>
-        </View>
-        <Text style={styles.styleHint}>只影响之后新建的卷与章节，不改已有章节标题。</Text>
-        {book?.volumes.map((v: Volume) => (
-          <View key={v.id} style={styles.volumeBlock}>
-            <View style={styles.volumeHead}>
-              <TextInput
-                style={styles.volumeTitleInput}
-                value={v.title}
-                onChangeText={(t) => renameVolume(v.id, t)}
-                placeholder="卷名"
-                placeholderTextColor="#a69d8e"
-              />
-              <Btn
-                label="+ 章"
-                small
-                onPress={() => {
-                  addChapter(v.id)
-                }}
-              />
-              {(book?.volumes.length ?? 0) > 1 ? (
-                <Pressable
-                  onPress={() => onDeleteVolume(v)}
-                  hitSlop={8}
-                  style={styles.volumeDeleteBtn}
-                  accessibilityLabel={`删除卷 ${v.title}`}
-                >
-                  <Text style={{ color: colors.danger, fontSize: 16, fontWeight: '600' }}>×</Text>
-                </Pressable>
-              ) : null}
-            </View>
-            {v.chapters.map((c) => {
-              const active = c.id === currentChapterId
-              return (
-                <View key={c.id} style={[styles.chapterRow, active && styles.chapterRowActive]}>
-                  <Pressable
-                    style={{ flex: 1 }}
-                    onPress={() => {
-                      selectChapter(c.id)
-                      setCatalogOpen(false)
-                    }}
-                  >
-                    <Text style={[styles.chapterRowTitle, active && { color: colors.accent, fontWeight: '700' }]}>
-                      {c.title}
-                    </Text>
-                    <Text style={styles.dim}>{countChineseWords(c.content)} 字</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => onDeleteChapter(c.id, c.title)}
-                    hitSlop={8}
-                    style={styles.deleteBtn}
-                  >
-                    <Text style={{ color: colors.danger, fontSize: 16 }}>×</Text>
-                  </Pressable>
-                </View>
-              )
-            })}
-            {v.chapters.length === 0 ? <Text style={styles.dim}>本卷暂无章节，点击「+ 章」新建。</Text> : null}
-          </View>
-        ))}
-        {!book?.volumes.length ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
+        <CatalogPanel
+          book={book}
+          currentChapterId={currentChapterId}
+          onPickChapter={(id) => {
+            selectChapter(id)
+            setCatalogOpen(false)
+          }}
+        />
       </SideDrawer>
 
       <BookShelfSheet visible={shelfOpen} onClose={() => setShelfOpen(false)} />
@@ -1005,30 +917,5 @@ const styles = StyleSheet.create({
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
   rowEnd: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 10 },
   dim: { fontSize: 12, color: colors.textDim },
-  volumeBlock: {
-    backgroundColor: colors.panel,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: 10,
-    marginBottom: 10,
-  },
-  volumeHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
-  volumeTitleInput: { flex: 1, fontSize: 14, fontWeight: '700', color: colors.text, paddingVertical: 2 },
-  volumeDeleteBtn: { paddingHorizontal: 8, paddingVertical: 2 },
-  styleRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 4 },
-  styleHint: { fontSize: 11, color: colors.textDim, lineHeight: 16, marginBottom: 10 },
-  chapterRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 7,
-    paddingHorizontal: 8,
-    borderRadius: radius.sm,
-    marginTop: 4,
-    backgroundColor: colors.bg,
-  },
-  chapterRowActive: { backgroundColor: colors.accentSoft },
-  chapterRowTitle: { fontSize: 13, color: colors.text },
-  deleteBtn: { paddingHorizontal: 8, paddingVertical: 2 },
   sectionTitle: { fontSize: 14, fontWeight: '700', color: colors.text },
 })
