@@ -447,33 +447,26 @@ export function StoryNodesPanel({
                   <Text style={[styles.badgeText, { color: statusColor(curStatus) }]}>{STATUS_LABEL[curStatus]}</Text>
                 </View>
               </View>
-              <View style={styles.progressTrack}>
+              <View style={[styles.progressTrack, styles.statusTrack]}>
                 <View
                   style={[styles.progressFill, { width: `${curProgress.pct}%`, backgroundColor: statusColor(curStatus) }]}
                 />
               </View>
-              <View style={styles.rowBetween}>
-                <Btn
-                  label={curProgress.completed ? '取消完成' : '标记完成'}
-                  small
-                  onPress={() => {
-                    const next = !curProgress.completed
-                    setStoryNodeCompleted(current.id, next)
-                    say(next ? '节点已标记完成' : '已取消完成标记')
-                  }}
-                />
-                <View style={styles.inlineFields}>
-                  <Text style={styles.inlineLabel}>预计完成</Text>
+              <View style={styles.planRow}>
+                <View style={styles.planCol}>
+                  <Text style={styles.planLabel}>预计完成</Text>
                   <TextInput
-                    style={styles.inlineInput}
+                    style={styles.planInput}
                     value={current.dueDate ?? ''}
                     onChangeText={(t) => updateStoryNode(current.id, { dueDate: t })}
                     placeholder="YYYY-MM-DD"
                     placeholderTextColor="#a69d8e"
                   />
-                  <Text style={[styles.inlineLabel, { marginLeft: 8 }]}>预计字数</Text>
+                </View>
+                <View style={[styles.planCol, { marginLeft: 8 }]}>
+                  <Text style={styles.planLabel}>预计字数</Text>
                   <TextInput
-                    style={[styles.inlineInput, { width: 64 }]}
+                    style={styles.planInput}
                     value={current.plannedWords ? String(current.plannedWords) : ''}
                     onChangeText={(t) => {
                       const digits = t.replace(/[^\d]/g, '')
@@ -485,6 +478,16 @@ export function StoryNodesPanel({
                   />
                 </View>
               </View>
+              <Btn
+                label={curProgress.completed ? '取消完成' : '标记完成'}
+                small
+                onPress={() => {
+                  const next = !curProgress.completed
+                  setStoryNodeCompleted(current.id, next)
+                  say(next ? '节点已标记完成' : '已取消完成标记')
+                }}
+                style={{ alignSelf: 'flex-start', marginTop: 8 }}
+              />
             </View>
 
             {/* 重要内容清单 */}
@@ -787,18 +790,20 @@ const styles = StyleSheet.create({
   statusTitle: { fontSize: 13, fontWeight: '600', color: colors.text, flex: 1, marginRight: 6 },
   statusSub: { fontSize: 11, fontWeight: '400', color: colors.textDim },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 },
-  inlineFields: { flexDirection: 'row', alignItems: 'center', flex: 1, justifyContent: 'flex-end', marginLeft: 8 },
-  inlineLabel: { fontSize: 11, color: colors.textDim, marginRight: 4 },
-  inlineInput: {
+  statusTrack: { flex: 0, alignSelf: 'stretch' },
+  planRow: { flexDirection: 'row', marginTop: 8 },
+  planCol: { flex: 1, minWidth: 0 },
+  planLabel: { fontSize: 11, color: colors.textDim, marginBottom: 3 },
+  planInput: {
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 6,
     backgroundColor: colors.panel,
-    paddingHorizontal: 6,
-    paddingVertical: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
     fontSize: 12,
     color: colors.text,
-    width: 92,
+    minHeight: 32,
   },
   kpRow: {
     flexDirection: 'row',
