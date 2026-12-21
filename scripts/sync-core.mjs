@@ -25,6 +25,7 @@ const modules = [
   'names/pools',
   'names/generator',
   'outline/tree',
+  'outline/chapterNumber',
   'characters/importance',
   'characters/graph',
   'stats/counter',

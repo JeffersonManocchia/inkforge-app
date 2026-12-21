@@ -1,6 +1,7 @@
 /** 码字页：目录、编辑、排版预设、一键排版、查找替换、字数与自动保存状态。 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AppState,
   Keyboard,
   Platform,
   Pressable,
@@ -13,15 +14,24 @@ import {
   type ScrollViewInstance,
   type TextInputInstance,
 } from 'react-native'
-import { BUILTIN_SENSITIVE_WORDS, countChineseWords, scanSensitive, type ChapterVersion, type Volume } from '../core'
+import {
+  BUILTIN_SENSITIVE_WORDS,
+  StatsTracker,
+  countChineseWords,
+  scanSensitive,
+  type ChapterNumberStyle,
+  type ChapterVersion,
+  type Volume,
+} from '../core'
 import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
-import { Btn, Chip, EmptyHint, Field, SectionTitle } from '../ui'
+import { Btn, Chip, EmptyHint, Field, SectionTitle, Segmented } from '../ui'
 import { Sheet } from '../components/Sheet'
 import { SideDrawer } from '../components/SideDrawer'
 import { BookShelfSheet } from '../components/BookShelfSheet'
 import { ChecksSheet } from '../components/ChecksSheet'
 import { FeeSheet } from '../components/FeeSheet'
+import { StatsSheet } from '../components/StatsSheet'
 import { buildProofItems, collectCharacterNames } from '../review'
 import { confirmAction, notice } from '../confirm'
 
@@ -48,7 +58,11 @@ export function WritingScreen() {
   const formatCurrent = useProject((s) => s.formatCurrent)
   const addVolume = useProject((s) => s.addVolume)
   const renameVolume = useProject((s) => s.renameVolume)
+  const deleteVolume = useProject((s) => s.deleteVolume)
+  const chapterNumberStyle = useProject((s) => s.chapterNumberStyle)
+  const setChapterNumberStyle = useProject((s) => s.setChapterNumberStyle)
   const addChapter = useProject((s) => s.addChapter)
+  const addSession = useProject((s) => s.addSession)
   const renameChapter = useProject((s) => s.renameChapter)
   const deleteChapter = useProject((s) => s.deleteChapter)
   const selectChapter = useProject((s) => s.selectChapter)
@@ -72,6 +86,7 @@ export function WritingScreen() {
   const [findOpen, setFindOpen] = useState(false)
   const [checksOpen, setChecksOpen] = useState(false)
   const [feeOpen, setFeeOpen] = useState(false)
+  const [statsOpen, setStatsOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const [replaceText, setReplaceText] = useState('')
   const [chapterBase, setChapterBase] = useState(0)
@@ -109,6 +124,19 @@ export function WritingScreen() {
     selApplyTimers.current.forEach((t) => clearTimeout(t))
     selApplyTimers.current = []
   }
+
+  // 码字统计：每次连续编辑（从首次输入到退出编辑 / 失焦 / 切章 / 切后台）记一条 WritingSession；
+  // 有效时长按相邻输入间隔 ≤3 秒累计（复用核心 StatsTracker），停顿不计入。
+  const sessionRef = useRef<{ bookId: string; chapterId: string; tracker: StatsTracker } | null>(null)
+  function flushSession() {
+    const cur = sessionRef.current
+    if (!cur) return
+    sessionRef.current = null
+    const sess = cur.tracker.toSession(cur.bookId, cur.chapterId, Date.now())
+    if (sess.charsAdded > 0 || sess.charsDeleted > 0 || sess.activeMs > 0) addSession(sess)
+  }
+  const flushSessionRef = useRef(flushSession)
+  flushSessionRef.current = flushSession
 
   function applyNativeSelection() {
     const target = targetSelRef.current
@@ -176,6 +204,7 @@ export function WritingScreen() {
   const checkCount = proofCount + sensitiveHitCount
 
   useEffect(() => {
+    flushSessionRef.current()
     setChapterBase(countChineseWords(chapter?.content ?? ''))
     // 切换章节：退出编辑态、收起键盘、回到正文顶部
     if (editingRef.current) {
@@ -240,6 +269,7 @@ export function WritingScreen() {
       if (!editingRef.current) return
       editingRef.current = false
       setEditing(false)
+      flushSessionRef.current()
       if (focusTimer.current) {
         clearTimeout(focusTimer.current)
         focusTimer.current = null
@@ -250,8 +280,20 @@ export function WritingScreen() {
     return () => sub.remove()
   }, [])
 
+  // 切到后台 / 切走应用时把当前写作会话落盘并立即保存，避免有效时长与新增字数丢失
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'background' || st === 'inactive') {
+        flushSessionRef.current()
+        void useProject.getState().flush()
+      }
+    })
+    return () => sub.remove()
+  }, [])
+
   useEffect(
     () => () => {
+      flushSessionRef.current()
       if (focusTimer.current) clearTimeout(focusTimer.current)
       if (caretTimer.current) clearTimeout(caretTimer.current)
       if (selTimer.current) clearTimeout(selTimer.current)
@@ -329,6 +371,7 @@ export function WritingScreen() {
   }
 
   function finishEdit() {
+    flushSessionRef.current()
     if (focusTimer.current) {
       clearTimeout(focusTimer.current)
       focusTimer.current = null
@@ -339,6 +382,24 @@ export function WritingScreen() {
     setEditing(false)
     editorInputRef.current?.blur()
     Keyboard.dismiss()
+  }
+
+  function openStats() {
+    if (editingRef.current) finishEdit()
+    setStatsOpen(true)
+  }
+
+  function onDeleteVolume(v: Volume) {
+    const n = v.chapters.length
+    const name = v.title.trim() || '未命名卷'
+    const msg =
+      n > 0
+        ? `删除卷「${name}」会同时删除其中 ${n} 章（含正文），此操作不可撤销。`
+        : `确定删除卷「${name}」吗？`
+    confirmAction('删除卷', msg, () => {
+      const ok = deleteVolume(v.id)
+      if (!ok) notice('无法删除', '至少需要保留一卷。')
+    })
   }
 
   // 按点击位置推算字符下标：逐字模拟换行与折行（真实处理短段落换行，避免按「每行固定字数 × 行号」估算时段落越多偏差越大、落到文末）
@@ -484,6 +545,7 @@ export function WritingScreen() {
   }
 
   function onEditorBlur() {
+    flushSessionRef.current()
     if (!editingRef.current) return
     clearTargetSel()
     clearSelOverride()
@@ -575,6 +637,7 @@ export function WritingScreen() {
               : ''}
           </Text>
         </Pressable>
+        <Btn label="统计" small onPress={openStats} style={{ marginRight: 6 }} />
         <Btn label="稿费" small onPress={() => setFeeOpen(true)} style={{ marginRight: 6 }} />
         <Btn label="目录" small onPress={() => setCatalogOpen(true)} style={{ marginRight: 6 }} />
         <Btn label="查找" small onPress={() => setFindOpen(true)} />
@@ -643,6 +706,18 @@ export function WritingScreen() {
               onChangeText={(t) => {
                 clearTargetSel()
                 if (selOverrideRef.current) clearSelOverride()
+                // 写作会话统计：首次输入时以改动前正文建立跟踪器，每次输入更新净增字数与有效时长
+                if (chapter && currentBookId) {
+                  const prev = chapter.content ?? ''
+                  const now = Date.now()
+                  let cur = sessionRef.current
+                  if (!cur || cur.chapterId !== chapter.id || cur.bookId !== currentBookId) {
+                    flushSessionRef.current()
+                    cur = { bookId: currentBookId, chapterId: chapter.id, tracker: new StatsTracker(prev, now) }
+                    sessionRef.current = cur
+                  }
+                  cur.tracker.update(t, now)
+                }
                 updateContent(t)
               }}
               onContentSizeChange={onEditorContentSize}
@@ -720,6 +795,20 @@ export function WritingScreen() {
           <Text style={styles.dim}>共 {book?.volumes.length ?? 0} 卷</Text>
           <Btn label="+ 新建卷" small kind="primary" onPress={() => addVolume()} />
         </View>
+        <View style={styles.styleRow}>
+          <Text style={styles.dim}>新章编号</Text>
+          <View style={{ flex: 1, marginLeft: 8 }}>
+            <Segmented<ChapterNumberStyle>
+              options={[
+                { value: 'cn', label: '中文 第一章' },
+                { value: 'arabic', label: '阿拉伯 第1章' },
+              ]}
+              value={chapterNumberStyle}
+              onChange={(v) => setChapterNumberStyle(v)}
+            />
+          </View>
+        </View>
+        <Text style={styles.styleHint}>只影响之后新建的卷与章节，不改已有章节标题。</Text>
         {book?.volumes.map((v: Volume) => (
           <View key={v.id} style={styles.volumeBlock}>
             <View style={styles.volumeHead}>
@@ -737,6 +826,16 @@ export function WritingScreen() {
                   addChapter(v.id)
                 }}
               />
+              {(book?.volumes.length ?? 0) > 1 ? (
+                <Pressable
+                  onPress={() => onDeleteVolume(v)}
+                  hitSlop={8}
+                  style={styles.volumeDeleteBtn}
+                  accessibilityLabel={`删除卷 ${v.title}`}
+                >
+                  <Text style={{ color: colors.danger, fontSize: 16, fontWeight: '600' }}>×</Text>
+                </Pressable>
+              ) : null}
             </View>
             {v.chapters.map((c) => {
               const active = c.id === currentChapterId
@@ -775,6 +874,8 @@ export function WritingScreen() {
       <ChecksSheet visible={checksOpen} onClose={() => setChecksOpen(false)} />
 
       <FeeSheet visible={feeOpen} onClose={() => setFeeOpen(false)} />
+
+      <StatsSheet visible={statsOpen} onClose={() => setStatsOpen(false)} />
 
       {/* 时光机（本章历史版本） */}
       <Sheet visible={historyOpen} title="时光机（本章）" onClose={() => setHistoryOpen(false)}>
@@ -914,6 +1015,9 @@ const styles = StyleSheet.create({
   },
   volumeHead: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
   volumeTitleInput: { flex: 1, fontSize: 14, fontWeight: '700', color: colors.text, paddingVertical: 2 },
+  volumeDeleteBtn: { paddingHorizontal: 8, paddingVertical: 2 },
+  styleRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 4 },
+  styleHint: { fontSize: 11, color: colors.textDim, lineHeight: 16, marginBottom: 10 },
   chapterRow: {
     flexDirection: 'row',
     alignItems: 'center',

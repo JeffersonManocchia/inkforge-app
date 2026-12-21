@@ -10,9 +10,11 @@ import {
   applyLayout,
   contentHash,
   countChineseWords,
+  formatChapterTitle,
   generateNameBatch,
   type Book,
   type Chapter,
+  type ChapterNumberStyle,
   type ChapterVersion,
   type Character,
   type CharacterRelation,
@@ -22,8 +24,10 @@ import {
   type InspirationNote,
   type NameCategoryId,
   type OutlineNode,
+  type PomodoroSettings,
   type ProjectData,
   type Volume,
+  type WritingSession,
 } from './core'
 import { loadRaw, saveRaw } from './storage'
 
@@ -46,9 +50,9 @@ function makeChapter(title: string, volumeId: string, order: number): Chapter {
   }
 }
 
-function makeVolume(title: string, bookId: string, order: number): Volume {
+function makeVolume(title: string, bookId: string, order: number, style: ChapterNumberStyle = 'cn'): Volume {
   const v: Volume = { id: uid('v'), bookId, title, order, chapters: [] }
-  v.chapters.push(makeChapter('第一章', v.id, 0))
+  v.chapters.push(makeChapter(formatChapterTitle(1, style), v.id, 0))
   return v
 }
 
@@ -77,6 +81,64 @@ function mergeFeeSettings(saved?: Partial<FeeSettings>): FeeSettings {
   }
 }
 
+/** 番茄钟配置默认值：与桌面端 mergePomodoro 保持一致（专注 25 分、休息 5 分、最多保留 120 天记录）。 */
+function mergePomodoro(saved?: PomodoroSettings): PomodoroSettings {
+  const focusMin =
+    typeof saved?.focusMin === 'number' && Number.isFinite(saved.focusMin) && saved.focusMin > 0
+      ? Math.min(120, Math.max(1, Math.round(saved.focusMin)))
+      : 25
+  const breakMin =
+    typeof saved?.breakMin === 'number' && Number.isFinite(saved.breakMin) && saved.breakMin > 0
+      ? Math.min(60, Math.max(1, Math.round(saved.breakMin)))
+      : 5
+  const records = Array.isArray(saved?.records)
+    ? saved.records
+        .filter((r) => r && typeof r.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.date))
+        .map((r) => ({
+          date: r.date,
+          count: Math.max(0, Math.round(Number(r.count) || 0)),
+          minutes: Math.max(0, Math.round(Number(r.minutes) || 0)),
+        }))
+        .slice(-120)
+    : []
+  return { focusMin, breakMin, records }
+}
+
+/** 清洗本地保存的码字会话记录；只保留字段合法、来自当前时间之前的记录（最多 500 条）。 */
+function sanitizeSessions(saved?: WritingSession[]): WritingSession[] {
+  if (!Array.isArray(saved)) return []
+  return saved
+    .filter(
+      (x) =>
+        x &&
+        typeof x.id === 'string' &&
+        typeof x.bookId === 'string' &&
+        typeof x.chapterId === 'string' &&
+        Number.isFinite(x.startedAt) &&
+        Number.isFinite(x.endedAt)
+    )
+    .map((x) => ({
+      id: x.id,
+      bookId: x.bookId,
+      chapterId: x.chapterId,
+      startedAt: Math.round(x.startedAt),
+      endedAt: Math.round(x.endedAt),
+      charsAdded: Math.max(0, Math.round(x.charsAdded || 0)),
+      charsDeleted: Math.max(0, Math.round(x.charsDeleted || 0)),
+      activeMs: Math.max(0, Math.round(x.activeMs || 0)),
+      idleMs: Math.max(0, Math.round(x.idleMs || 0)),
+    }))
+    .slice(-500)
+}
+
+/** 本地日期键 YYYY-MM-DD（用于番茄钟按天累计与码字统计）。 */
+export function todayKey(ts: number = Date.now()): string {
+  const d = new Date(ts)
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${d.getFullYear()}-${m}-${day}`
+}
+
 export interface MobileProjectData extends ProjectData {
   currentBookId?: string
   currentChapterId?: string
@@ -96,6 +158,9 @@ interface AppState {
   favoriteNames: GeneratedName[]
   sensitiveWords: string[]
   feeSettings: FeeSettings
+  pomodoro: PomodoroSettings
+  sessions: WritingSession[]
+  chapterNumberStyle: ChapterNumberStyle
   currentBookId: string
   currentChapterId: string
   presetId: string
@@ -115,6 +180,8 @@ interface AppState {
 
   addVolume: () => void
   renameVolume: (volumeId: string, title: string) => void
+  deleteVolume: (volumeId: string) => boolean
+  setChapterNumberStyle: (style: ChapterNumberStyle) => void
   addChapter: (volumeId: string) => Chapter | null
   renameChapter: (chapterId: string, title: string) => void
   deleteChapter: (chapterId: string) => void
@@ -149,6 +216,10 @@ interface AppState {
   addSensitiveWords: (words: string[]) => number
   removeSensitiveWord: (word: string) => void
   updateFeeSettings: (patch: Partial<FeeSettings>) => void
+  updatePomodoroSettings: (patch: Partial<Pick<PomodoroSettings, 'focusMin' | 'breakMin'>>) => void
+  /** 记一次完成的番茄（传入本次专注分钟数）。 */
+  recordPomodoro: (minutes: number) => void
+  addSession: (session: WritingSession) => void
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
@@ -160,13 +231,15 @@ function serialize(s: AppState): MobileProjectData {
     characters: s.characters,
     relations: s.relations,
     outlines: s.outlines.map(({ children: _children, ...n }) => n as OutlineNode),
-    sessions: [],
+    sessions: s.sessions,
     history: s.history,
     inspirations: s.inspirations,
     presets: s.presets,
     favoriteNames: s.favoriteNames,
     sensitiveWords: s.sensitiveWords,
     feeSettings: s.feeSettings,
+    pomodoro: s.pomodoro,
+    chapterNumberStyle: s.chapterNumberStyle,
     currentBookId: s.currentBookId,
     currentChapterId: s.currentChapterId,
     presetId: s.presetId,
@@ -204,6 +277,9 @@ export const useProject = create<AppState>((set, get) => {
     favoriteNames: [],
     sensitiveWords: [],
     feeSettings: mergeFeeSettings(),
+    pomodoro: mergePomodoro(),
+    sessions: [],
+    chapterNumberStyle: 'cn',
     currentBookId: '',
     currentChapterId: '',
     presetId: 'default',
@@ -229,6 +305,9 @@ export const useProject = create<AppState>((set, get) => {
             favoriteNames: d.favoriteNames ?? [],
             sensitiveWords: (d.sensitiveWords ?? []).filter((w) => typeof w === 'string' && w.trim()).map((w) => w.trim()),
             feeSettings: mergeFeeSettings(d.feeSettings),
+            pomodoro: mergePomodoro(d.pomodoro),
+            sessions: sanitizeSessions(d.sessions),
+            chapterNumberStyle: d.chapterNumberStyle === 'arabic' ? 'arabic' : 'cn',
             currentBookId: fixed.currentBookId,
             currentChapterId: fixed.currentChapterId,
             presetId: d.presetId || 'default',
@@ -253,6 +332,9 @@ export const useProject = create<AppState>((set, get) => {
         favoriteNames: [],
         sensitiveWords: [],
         feeSettings: mergeFeeSettings(),
+        pomodoro: mergePomodoro(),
+        sessions: [],
+        chapterNumberStyle: 'cn',
         currentBookId: book.id,
         currentChapterId: book.volumes[0].chapters[0].id,
         presetId: 'default',
@@ -293,9 +375,8 @@ export const useProject = create<AppState>((set, get) => {
       if (!t) return null
       const id = uid('b')
       const now = Date.now()
-      const v: Volume = { id: uid('v'), bookId: id, title: '第一卷', order: 0, chapters: [] }
-      const c = makeChapter('第一章', v.id, 0)
-      v.chapters.push(c)
+      const v = makeVolume('第一卷', id, 0, get().chapterNumberStyle)
+      const c = v.chapters[0]
       const target = Number(targetWords) > 0 ? Math.floor(Number(targetWords)) : undefined
       const book: Book = {
         id,
@@ -374,7 +455,7 @@ export const useProject = create<AppState>((set, get) => {
       const s = get()
       const book = s.books.find((b) => b.id === s.currentBookId)
       if (!book) return
-      const v = makeVolume(`第${book.volumes.length + 1}卷`, book.id, book.volumes.length)
+      const v = makeVolume(`第${book.volumes.length + 1}卷`, book.id, book.volumes.length, s.chapterNumberStyle)
       const books = s.books.map((b) => (b.id === book.id ? { ...b, volumes: [...b.volumes, v] } : b))
       afterChange({ books, currentChapterId: v.chapters[0].id })
     },
@@ -390,13 +471,43 @@ export const useProject = create<AppState>((set, get) => {
       afterChange({ books })
     },
 
+    deleteVolume(volumeId) {
+      const s = get()
+      const book = s.books.find((b) => b.id === s.currentBookId)
+      if (!book || book.volumes.length <= 1) return false
+      const target = book.volumes.find((v) => v.id === volumeId)
+      if (!target) return false
+      let volumes = book.volumes.filter((v) => v.id !== volumeId).map((v, i) => ({ ...v, order: i }))
+      // 删完若整本书没有任何章节，给第一卷补一个默认章节，避免编辑区空白无章可选
+      if (!volumes.some((v) => v.chapters.length > 0) && volumes[0]) {
+        const c = makeChapter(formatChapterTitle(1, s.chapterNumberStyle), volumes[0].id, 0)
+        volumes = volumes.map((v, i) => (i === 0 ? { ...v, chapters: [c] } : v))
+      }
+      const books = s.books.map((b) => (b.id === book.id ? { ...b, volumes, updatedAt: Date.now() } : b))
+      const chapterStillExists = volumes.some((v) => v.chapters.some((c) => c.id === s.currentChapterId))
+      const patch: Partial<AppState> = { books }
+      if (!chapterStillExists) {
+        const first = volumes.flatMap((v) => v.chapters)[0]
+        patch.currentChapterId = first?.id ?? ''
+      }
+      afterChange(patch)
+      return true
+    },
+
+    setChapterNumberStyle(style) {
+      const next: ChapterNumberStyle = style === 'arabic' ? 'arabic' : 'cn'
+      if (get().chapterNumberStyle === next) return
+      // 只影响之后新建的卷 / 章，不改已有章节标题
+      afterChange({ chapterNumberStyle: next })
+    },
+
     addChapter(volumeId) {
       const s = get()
       const book = s.books.find((b) => b.id === s.currentBookId)
       if (!book) return null
       const vol = book.volumes.find((v) => v.id === volumeId)
       if (!vol) return null
-      const c = makeChapter(`第${vol.chapters.length + 1}章`, vol.id, vol.chapters.length)
+      const c = makeChapter(formatChapterTitle(vol.chapters.length + 1, s.chapterNumberStyle), vol.id, vol.chapters.length)
       const books = s.books.map((b) =>
         b.id === book.id
           ? { ...b, lastChapterId: c.id, volumes: b.volumes.map((v) => (v.id === volumeId ? { ...v, chapters: [...v.chapters, c] } : v)) }
@@ -443,7 +554,7 @@ export const useProject = create<AppState>((set, get) => {
         }
         const v = target.volumes[0]
         if (v) {
-          const c = makeChapter('第一章', v.id, 0)
+          const c = makeChapter(formatChapterTitle(1, s.chapterNumberStyle), v.id, 0)
           nextBooks = nextBooks.map((b) =>
             b.id === book.id ? { ...b, volumes: b.volumes.map((x) => (x.id === v.id ? { ...x, chapters: [c] } : x)) } : b
           )
@@ -766,6 +877,46 @@ export const useProject = create<AppState>((set, get) => {
             : cur.daysPerMonth,
       }
       afterChange({ feeSettings: next })
+    },
+
+    updatePomodoroSettings(patch) {
+      const s = get()
+      const cur = s.pomodoro
+      const next: PomodoroSettings = {
+        focusMin:
+          typeof patch.focusMin === 'number' && Number.isFinite(patch.focusMin)
+            ? Math.min(120, Math.max(1, Math.round(patch.focusMin)))
+            : cur.focusMin,
+        breakMin:
+          typeof patch.breakMin === 'number' && Number.isFinite(patch.breakMin)
+            ? Math.min(60, Math.max(1, Math.round(patch.breakMin)))
+            : cur.breakMin,
+        records: cur.records,
+      }
+      if (next.focusMin === cur.focusMin && next.breakMin === cur.breakMin) return
+      afterChange({ pomodoro: next })
+    },
+
+    recordPomodoro(minutes) {
+      const s = get()
+      const key = todayKey()
+      const mins = Math.max(1, Math.round(minutes || 0))
+      const records = s.pomodoro.records.slice()
+      const idx = records.findIndex((r) => r.date === key)
+      if (idx >= 0) {
+        records[idx] = { ...records[idx], count: records[idx].count + 1, minutes: records[idx].minutes + mins }
+      } else {
+        records.push({ date: key, count: 1, minutes: mins })
+      }
+      const trimmed = records.length > 120 ? records.slice(-120) : records
+      afterChange({ pomodoro: { ...s.pomodoro, records: trimmed } })
+    },
+
+    addSession(session) {
+      const s = get()
+      const sessions = [...s.sessions, session]
+      const trimmed = sessions.length > 500 ? sessions.slice(-500) : sessions
+      afterChange({ sessions: trimmed })
     },
   }
 })

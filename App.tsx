@@ -4,6 +4,7 @@ import { AppState, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 
 import { StatusBar } from 'expo-status-bar'
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useProject } from './src/store'
+import { usePomodoro } from './src/pomodoro'
 import { colors, spacing } from './src/theme'
 import { WritingScreen } from './src/screens/WritingScreen'
 import { OutlineScreen } from './src/screens/OutlineScreen'
@@ -28,6 +29,19 @@ function Root() {
   const [tab, setTab] = useState<TabKey>('writing')
   const [keyboardUp, setKeyboardUp] = useState(false)
   const insets = useSafeAreaInsets()
+  const pomoRunning = usePomodoro((s) => s.running)
+
+  // 番茄钟计时器挂在根部：关闭统计弹层 / 切换底部标签页时仍继续走时，到点自动记录番茄
+  useEffect(() => {
+    if (!pomoRunning) return
+    const t = setInterval(() => usePomodoro.getState().tick(), 250)
+    return () => clearInterval(t)
+  }, [pomoRunning])
+
+  // 草稿载入后把已保存的专注 / 休息时长同步到番茄钟初始显示
+  useEffect(() => {
+    if (loaded) usePomodoro.getState().syncSettings()
+  }, [loaded])
 
   // 键盘弹出时隐藏底部标签栏：否则 Android 调整窗口高度会把标签栏顶到键盘上方
   useEffect(() => {
