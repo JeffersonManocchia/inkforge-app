@@ -260,6 +260,8 @@ interface AppState {
    */
   moveChapter: (chapterId: string, toVolumeId: string, toIndex: number) => boolean
   updateContent: (content: string) => void
+  /** 写入指定章节正文（AI 润色 / 续写等整段替换）：snapshotLabel 非空时先存时光机；返回是否成功写入。 */
+  writeChapterContent: (chapterId: string, content: string, snapshotLabel?: string) => boolean
   formatCurrent: (blank?: boolean) => void
   setPresetId: (id: string) => void
 
@@ -721,6 +723,43 @@ export const useProject = create<AppState>((set, get) => {
             }
       )
       afterChange({ books })
+    },
+
+    writeChapterContent(chapterId, content, snapshotLabel) {
+      const s = get()
+      if (!chapterId) return false
+      let found = false
+      for (const b of s.books) {
+        for (const v of b.volumes) {
+          if (v.chapters.some((c) => c.id === chapterId)) {
+            found = true
+            break
+          }
+        }
+        if (found) break
+      }
+      if (!found) return false
+      if (snapshotLabel) get().pushVersion(chapterId, snapshotLabel)
+      const now = Date.now()
+      const books = s.books.map((b) => {
+        let touched = false
+        const volumes = b.volumes.map((v) => {
+          if (!v.chapters.some((c) => c.id === chapterId)) return v
+          touched = true
+          return {
+            ...v,
+            chapters: v.chapters.map((c) => {
+              if (c.id !== chapterId) return c
+              // 正文已被整段替换：移除桌面端富文本 HTML，避免旧格式与纯文本不一致
+              const { contentHtml: _drop, ...rest } = c
+              return { ...rest, content, updatedAt: now, rev: c.rev + 1, hash: contentHash(content) }
+            }),
+          }
+        })
+        return touched ? { ...b, updatedAt: now, volumes } : b
+      })
+      afterChange({ books })
+      return true
     },
 
     formatCurrent(blank) {

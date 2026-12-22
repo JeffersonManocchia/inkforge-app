@@ -41,6 +41,16 @@ function Root() {
   const lockFinished = useLock((s) => s.finished)
   const nodeTimerStartedAt = useNodeTimer((s) => s.startedAt)
   const aiSheetOpen = useAi((s) => s.sheetOpen)
+  // 全局 AI 弹层按需挂载：在 Web 端 Modal 按挂载顺序决定叠放次序，打开时才挂载才能保证盖在节点详情等已打开弹层之上
+  const [aiSheetMounted, setAiSheetMounted] = useState(false)
+  useEffect(() => {
+    if (aiSheetOpen) {
+      setAiSheetMounted(true)
+      return
+    }
+    const t = setTimeout(() => setAiSheetMounted(false), 280)
+    return () => clearTimeout(t)
+  }, [aiSheetOpen])
 
   // 小说节点写作计时挂在根部：切到「码字」或其它标签页时仍继续计时，每 30 秒自动累计
   useEffect(() => {
@@ -122,7 +132,7 @@ function Root() {
         {tab === 'settings' ? <SettingsScreen /> : null}
       </View>
       {/* 全局唯一的 AI 配置弹层：设置页与各 AI 功能入口共用（由 useAi.openSheet 打开） */}
-      <AiSheet visible={aiSheetOpen} onClose={() => useAi.getState().closeSheet()} />
+      {aiSheetMounted ? <AiSheet visible={aiSheetOpen} onClose={() => useAi.getState().closeSheet()} /> : null}
       {!keyboardUp ? (
         <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
           {TABS.map((t) => {

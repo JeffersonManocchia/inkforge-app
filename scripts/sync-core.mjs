@@ -32,6 +32,7 @@ const modules = [
   'ai/models',
   'ai/providers',
   'ai/writing',
+  'ai/continue',
   'characters/importance',
   'characters/graph',
   'stats/counter',
