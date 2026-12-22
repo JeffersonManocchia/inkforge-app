@@ -16,6 +16,9 @@ function initialExpandedId(book: Book | null, currentChapterId: string): string 
 
 type CountCache = Map<string, { content: string; count: number }>
 
+// 全模块共享字数缓存：抽屉关闭会卸载 CatalogPanel，缓存放在组件外后重新打开同一卷无需重扫正文
+const COUNT_CACHE: CountCache = new Map()
+
 /** 卷标题：默认纯文本（避免为每一卷挂原生输入框），点击后才切换为输入框编辑。 */
 function VolumeTitle({
   volumeId,
@@ -309,7 +312,7 @@ const VolumeItem = React.memo(function VolumeItem({
   )
 })
 
-export function CatalogPanel({
+export const CatalogPanel = React.memo(function CatalogPanel({
   book,
   currentChapterId,
   onPickChapter,
@@ -329,27 +332,25 @@ export function CatalogPanel({
   // 当前展开「整理」操作区的章节（同时只开一个）
   const [opsChapterId, setOpsChapterId] = useState<string | null>(null)
 
-  // 章节字数：缓存按章 id + 正文引用校验；展开某卷时先渲染行，再在空闲分片里补齐字数，避免展开瞬间扫描长正文卡顿
-  const cacheRef = useRef<CountCache>(new Map())
+  // 章节字数：缓存按章 id + 正文内容校验；展开某卷时先渲染行与已知字数，未命中的等抽屉滑入 / 点击反馈结束后
+  // 再分片统计（每片只占主线程 5ms，期间不触发 React 重渲染），全部算完一次性上屏，避免展开 / 收起掉帧
   const [counts, setCounts] = useState<Record<string, number>>({})
 
   useEffect(() => {
     if (!expandedId || !book) {
-      setCounts({})
+      setCounts((prev) => (Object.keys(prev).length ? {} : prev))
       return
     }
     const vol = book.volumes.find((v) => v.id === expandedId)
     if (!vol) {
-      setCounts({})
+      setCounts((prev) => (Object.keys(prev).length ? {} : prev))
       return
     }
-    const cache = cacheRef.current
-    // 清理已删除章节的缓存，避免持有旧正文引用
-    if (cache.size) {
-      const valid = new Set<string>()
-      for (const v of book.volumes) for (const c of v.chapters) valid.add(c.id)
-      for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key)
-    }
+    const cache = COUNT_CACHE
+    // 清理已删除章节的缓存，避免长期持有旧正文引用
+    const valid = new Set<string>()
+    for (const v of book.volumes) for (const c of v.chapters) valid.add(c.id)
+    for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key)
 
     let cancelled = false
     const known: Record<string, number> = {}
@@ -360,26 +361,41 @@ export function CatalogPanel({
       if (hit && hit.content === content) known[c.id] = hit.count
       else missing.push(c)
     }
-    setCounts(known)
+    setCounts((prev) => {
+      const pk = Object.keys(prev)
+      const nk = Object.keys(known)
+      if (pk.length === nk.length && nk.every((k) => prev[k] === known[k])) return prev
+      return known
+    })
     if (!missing.length) return
 
     let i = 0
     let timer: ReturnType<typeof setTimeout> | null = null
-    const run = () => {
+    const pending: Record<string, number> = {}
+
+    const step = () => {
       if (cancelled) return
       const start = Date.now()
-      const batch: Record<string, number> = {}
-      while (i < missing.length && Date.now() - start < 6) {
+      while (i < missing.length && Date.now() - start < 5) {
         const c = missing[i++]
         const content = c.content ?? ''
         const count = countChineseWords(content)
         cache.set(c.id, { content, count })
-        batch[c.id] = count
+        pending[c.id] = count
       }
-      if (!cancelled && Object.keys(batch).length) setCounts((prev) => ({ ...prev, ...batch }))
-      if (i < missing.length) timer = setTimeout(run, 0)
+      if (i < missing.length) {
+        timer = setTimeout(step, 0)
+        return
+      }
+      if (cancelled) return
+      setCounts((prev) => ({ ...prev, ...pending }))
     }
-    timer = setTimeout(run, 0)
+    // 延后到抽屉滑入动画（220ms）与点击反馈结束后再开始统计，避免与动画抢 JS 线程；
+    // 已缓存的字数已同步上屏，未命中的行先显示「…」再一次性补齐
+    timer = setTimeout(() => {
+      timer = null
+      if (!cancelled) step()
+    }, 240)
     return () => {
       cancelled = true
       if (timer) clearTimeout(timer)
@@ -586,7 +602,7 @@ export function CatalogPanel({
       {!volumeCount ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
     </View>
   )
-}
+})
 
 const styles = StyleSheet.create({
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
