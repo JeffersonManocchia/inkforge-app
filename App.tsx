@@ -7,6 +7,7 @@ import { useProject } from './src/store'
 import { usePomodoro } from './src/pomodoro'
 import { formatLockResult, useLock } from './src/lock'
 import { useNodeTimer } from './src/nodeTimer'
+import { useAi } from './src/ai'
 import { notice } from './src/confirm'
 import { colors, spacing } from './src/theme'
 import { WritingScreen } from './src/screens/WritingScreen'
@@ -83,6 +84,7 @@ function Root() {
 
   useEffect(() => {
     void hydrate()
+    void useAi.getState().load()
   }, [hydrate])
 
   useEffect(() => {
