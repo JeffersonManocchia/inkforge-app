@@ -29,6 +29,7 @@
 > **分支 `fix/drawer-animation`（2026-12-22 晚，基于 `feat/offline7-ai-writing`）**：作者真机复测第 2、3 项通过，反馈「目录打开还是有点卡顿，可能是没有加动画过渡、看着生硬」；根因是关闭时父级 `visible=false` 立即隐藏 Modal 导致没有滑出过渡、打开动画在 Modal 挂载完成前就启动（被内容挂载阻塞/基本跑完），且真机用 JS 驱动动画与目录挂载抢线程。现改为：`mounted` 接管 Modal 可见性（先滑出再卸载）、遮罩同步淡入淡出、挂载后双 rAF 再启动滑入；原生端改用 `useNativeDriver: true`（transform / opacity 走 UI 线程）。详见第 14.2 节；验证 20/20 通过，已合并回 `feat/offline7-ai-writing`（未合并主线，待真机复测）。
 > **分支 `fix/drawer-close`（2026-12-22 深夜，基于 `feat/offline7-ai-writing`）**：作者真机反馈「目录展开后，点击关闭无效」。根因是 14.2 引入 Android `useNativeDriver: true` 后，打开动画自然结束时 `_animation` 已为 `null`，`tx.stopAnimation(callback)` 在原生端走 `getValue` 支路，而 RN 0.88 Android single-op 批处理下该操作只入队、没有动画 stop 触发 flush，回调永不返回 → 关闭动画与 `setMounted(false)` 都不执行。修复：统一改回 JS 驱动（回调同步、值精确），关闭逻辑不依赖动画 `finished`（按代次卸载 + 定时器兜底），并按剩余距离计算滑出时长。详见第 14.3 节；Web 专项 15/15 通过。
 > **分支 `fix/drawer-perf`（2026-12-22 晚，基于 `feat/offline7-ai-writing`）**：作者复测反馈「整体比上一轮好些、能正常关闭了，但性能还可以再进一步」；目录展开卷改为**渐进渲染**——首屏只挂首批 18 章（此前一次挂整卷 40~100 行），滚动距底 420px 或点「继续加载余下 N 章」每次追加 22 行，内容不足一屏自动补齐；首次打开的字数统计延后到滑入动画结束（360ms）后再分片统计，抽屉内换卷 / 追加行不延迟；缓存命中时挂载初始 state 直接带字数（首帧无「…」）；`ScrollView` 从 `SideDrawer` 移入 `CatalogPanel` 使滚动加载可控。详见第 14.4 节；Web 专项 30/30（8 卷×40 章、8 卷×100 章均通过），已合并回 `feat/offline7-ai-writing`（未合并主线，待真机复测）。
+> **已合并（2026-12-22 晚）**：作者真机复测离线 6、离线 7（含 AI 配置独立入口、目录抽屉动画 / 关闭 / 性能修复）全部通过；`feat/offline7-ai-writing` 已 `--no-ff` 合并入 `feat/m2-mobile-writing`（合并提交 `36bcb25`）并双端推送。
 
 ## 0. 真机反馈修复（分支 `fix/mobile-ux-round1`）
 
@@ -326,7 +327,7 @@ npx expo install --fix   # 如提示 SDK 版本不匹配，再决定是否执行
 
 **下一批离线功能候选（按改动小、纯本地、可本地验证排序；等真机通过后按此顺序实施）**
 
-> 进度（2026-12-22 晚）：**离线 1（`639eb81`）、离线 2（`e226673`）、离线 3 及补丁（`11db03a`）、目录性能二次优化（`c577e1f`）、离线 4（`af6b53e`）、离线 5（`f367a59`）均已真机复测通过并合并入 `feat/m2-mobile-writing`**；**离线 6（AI 设置 BYOK + 小说节点 AI 完成度核对，含 AI 配置独立为底部「设置」页 `16f343f`）已在分支 `feat/offline6-ai-node-eval` 完成**（见第 13 节）；**离线 7（AI 润色 / AI 续写）已在分支 `feat/offline7-ai-writing` 完成**（见第 14 节）；两批均待作者真机复测，通过后再合并。
+> 进度（2026-12-22 晚）：**离线 1（`639eb81`）、离线 2（`e226673`）、离线 3 及补丁（`11db03a`）、目录性能二次优化（`c577e1f`）、离线 4（`af6b53e`）、离线 5（`f367a59`）均已真机复测通过并合并入 `feat/m2-mobile-writing`**；**离线 6（AI 设置 BYOK + 小说节点 AI 完成度核对，含 AI 配置独立为底部「设置」页 `16f343f`）已在分支 `feat/offline6-ai-node-eval` 完成**（见第 13 节）；**离线 7（AI 润色 / AI 续写）已在分支 `feat/offline7-ai-writing` 完成**（见第 14 节）；**两批及目录抽屉动画 / 关闭 / 性能修复均已真机复测通过，并经 `feat/offline7-ai-writing` 合并入 `feat/m2-mobile-writing`（合并提交 `36bcb25`）**。下一批按作者指示继续 AI 能力（AI 取名、AI 灵感归纳）与剩余离线项（Word 导出、关系图节点拖拽与手势平移）。
 
 | 批次 | 功能 | 说明 | 复用核心包 |
 |---|---|---|---|
