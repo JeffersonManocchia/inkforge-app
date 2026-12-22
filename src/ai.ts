@@ -176,7 +176,12 @@ export async function aiChat(
     temperature?: number
     maxTokens?: number
   } = {}
-): Promise<{ content: string; model: string; finishReason: string }> {
+): Promise<{
+  content: string
+  model: string
+  finishReason: string
+  usage: { promptTokens: number; completionTokens: number; totalTokens: number }
+}> {
   const cfg = opts.config ?? useAi.getState().config
   const endpoint = chatEndpointFor(cfg.baseUrl)
   if (!endpoint) throw new Error('Base URL 无效：请填写 http:// 或 https:// 开头的接口地址')
@@ -200,7 +205,12 @@ export async function aiChat(
   )
   if (!res.ok) throw new Error(explainChatError(res.status, json ?? text))
   const parsed = parseChatCompletion(json)
-  return { content: parsed.content, model: parsed.model, finishReason: parsed.finishReason }
+  return {
+    content: parsed.content,
+    model: parsed.model,
+    finishReason: parsed.finishReason,
+    usage: parsed.usage,
+  }
 }
 
 /** 拉取模型列表（同时用于测试连接 / API Key 是否有效）。 */

@@ -1,9 +1,17 @@
-/** 设置页：全局统一的 AI 配置（BYOK）入口、当前配置摘要与本地存储说明。 */
-import React from 'react'
+/** 设置页：全局统一的 AI 配置（BYOK）入口、Word 导出与本地存储说明。 */
+import React, { useState } from 'react'
 import { ScrollView, StyleSheet, Text, View } from 'react-native'
 import { aiProviderPreset, isAiConfigured, useAi } from '../ai'
+import { notice } from '../confirm'
+import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn } from '../ui'
+import {
+  exportBookWord,
+  exportChapterWord,
+  exportStoryNodesWord,
+  type ExportResult,
+} from '../wordExport'
 
 function maskKey(key: string): string {
   const k = key.trim()
@@ -28,6 +36,34 @@ export function SettingsScreen() {
   const configured = isAiConfigured(config)
   const preset = aiProviderPreset(config)
   const providerLabel = config.providerId === 'custom' ? '自定义接口' : (preset?.name ?? config.providerId)
+
+  const book = useProject(selectCurrentBook)
+  const chapter = useProject(selectCurrentChapter)
+  const allStoryNodes = useProject((s) => s.storyNodes)
+  const bookNodeCount = book ? allStoryNodes.filter((n) => n.bookId === book.id).length : 0
+  const [exporting, setExporting] = useState<'' | 'chapter' | 'book' | 'nodes'>('')
+  const [exportStatus, setExportStatus] = useState<{ ok: boolean; text: string } | null>(null)
+
+  async function runExport(kind: 'chapter' | 'book' | 'nodes') {
+    if (exporting) return
+    setExporting(kind)
+    setExportStatus(null)
+    let r: ExportResult
+    try {
+      if (kind === 'chapter') {
+        r = chapter ? await exportChapterWord(chapter) : { ok: false, message: '当前没有打开的章节' }
+      } else if (kind === 'book') {
+        r = book ? await exportBookWord(book) : { ok: false, message: '当前没有打开的书' }
+      } else {
+        r = book ? await exportStoryNodesWord(book, allStoryNodes) : { ok: false, message: '当前没有打开的书' }
+      }
+    } catch (e) {
+      r = { ok: false, message: e instanceof Error ? e.message : String(e) }
+    }
+    setExporting('')
+    setExportStatus({ ok: r.ok, text: r.message })
+    if (!r.ok) notice('导出失败', r.message)
+  }
 
   return (
     <View style={styles.root}>
@@ -71,6 +107,55 @@ export function SettingsScreen() {
             onPress={() => useAi.getState().openSheet()}
             accessibilityLabel="配置 AI"
           />
+        </View>
+
+        <View style={styles.card} accessibilityLabel="Word 导出">
+          <Text style={styles.cardTitle}>Word 导出（.docx）</Text>
+          <Text style={styles.desc}>
+            采用内置「起点标准」排版（宋体小四、1.5 倍行距、首行缩进两字，保留正文粗体 / 斜体 / 下划线 / 颜色 / 字体）。
+            原生端生成后调起系统分享面板，可另存到文件或发送给其它应用；Web 端直接下载。
+          </Text>
+          <View style={styles.exportBtns}>
+            <Btn
+              label={exporting === 'chapter' ? '正在导出…' : '导出本章 Word'}
+              small
+              kind="primary"
+              disabled={!chapter || !!exporting}
+              onPress={() => runExport('chapter')}
+              accessibilityLabel="导出本章 Word"
+              style={{ marginRight: 6, marginBottom: 6 }}
+            />
+            <Btn
+              label={exporting === 'book' ? '正在导出…' : '导出全书 Word'}
+              small
+              kind="primary"
+              disabled={!book || !!exporting}
+              onPress={() => runExport('book')}
+              accessibilityLabel="导出全书 Word"
+              style={{ marginRight: 6, marginBottom: 6 }}
+            />
+            <Btn
+              label={exporting === 'nodes' ? '正在导出…' : '导出节点细纲 Word'}
+              small
+              disabled={!bookNodeCount || !!exporting}
+              onPress={() => runExport('nodes')}
+              accessibilityLabel="导出节点细纲 Word"
+              style={{ marginBottom: 6 }}
+            />
+          </View>
+          <Text style={styles.exportMeta}>
+            {book
+              ? `当前书《${book.title}》：本章${chapter ? `「${chapter.title}」` : '无'} · 小说节点 ${bookNodeCount} 个`
+              : '当前没有打开的书'}
+          </Text>
+          {exportStatus ? (
+            <Text
+              style={[styles.exportStatus, !exportStatus.ok && { color: '#8a5a1f' }]}
+              accessibilityLabel="导出状态"
+            >
+              {exportStatus.text}
+            </Text>
+          ) : null}
         </View>
 
         <View style={styles.card} accessibilityLabel="本地存储与隐私">
@@ -130,5 +215,8 @@ const styles = StyleSheet.create({
   },
   warnText: { fontSize: 12, color: colors.accent, lineHeight: 18 },
   bullet: { fontSize: 12, color: colors.textDim, lineHeight: 19, marginTop: 6 },
+  exportBtns: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 2 },
+  exportMeta: { fontSize: 11.5, color: colors.textDim, lineHeight: 17, marginBottom: 4 },
+  exportStatus: { fontSize: 12, color: colors.success, lineHeight: 18, marginTop: 2 },
   foot: { fontSize: 11, color: colors.textDim, textAlign: 'center', marginTop: spacing.sm },
 })

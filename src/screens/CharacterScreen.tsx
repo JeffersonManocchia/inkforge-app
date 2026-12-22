@@ -1,7 +1,8 @@
-/** 人物页：人物卡片（含角色重要性）+ 关系图与关系管理。 */
-import React, { useEffect, useMemo, useState } from 'react'
+/** 人物页：人物卡片（含角色重要性）+ 关系图（节点拖拽、空白拖动平移、缩放、自动排布）与关系管理。 */
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -10,7 +11,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native'
-import Svg, { Circle, Line, Text as SvgText } from 'react-native-svg'
+import Svg, { Circle, G, Line, Text as SvgText } from 'react-native-svg'
 import {
   CHARACTER_IMPORTANCES,
   importanceLevel,
@@ -27,6 +28,22 @@ import { Sheet } from '../components/Sheet'
 
 const RELATION_KINDS: CharacterRelation['kind'][] = ['亲属', '师徒', '盟友', '敌对', '爱慕', '君臣', '其他']
 const GENDERS: Array<NonNullable<Character['gender']>> = ['男', '女', '未知']
+
+interface GraphGeom {
+  baseScale: number
+  offX: number
+  offY: number
+}
+
+/** 舞台像素坐标 → 世界坐标（1000×680 viewBox 经 meet 适配 + 缩放 / 平移逆变换）。 */
+function toWorld(sx: number, sy: number, geom: GraphGeom, view: { k: number; tx: number; ty: number }) {
+  const ix = (sx - geom.offX) / (geom.baseScale || 1)
+  const iy = (sy - geom.offY) / (geom.baseScale || 1)
+  return {
+    x: 500 + (ix - 500 - view.tx) / view.k,
+    y: 340 + (iy - 340 - view.ty) / view.k,
+  }
+}
 
 export function CharacterScreen() {
   const currentBookId = useProject((s) => s.currentBookId)
@@ -55,7 +72,10 @@ export function CharacterScreen() {
   const [relTo, setRelTo] = useState('')
   const [relKind, setRelKind] = useState<CharacterRelation['kind']>('盟友')
   const [relLabel, setRelLabel] = useState('')
-  const [zoom, setZoom] = useState(1)
+  // 关系图视图：k 缩放、tx/ty 平移（世界坐标单位，与 viewBox 无关）
+  const [view, setView] = useState({ k: 1, tx: 0, ty: 0 })
+  // 拖拽中的节点临时位置（松手时再写回 store，避免每帧落盘）
+  const [dragPos, setDragPos] = useState<{ id: string; x: number; y: number } | null>(null)
 
   const { width } = useWindowDimensions()
   const graphW = Math.max(280, width - spacing.md * 2)
@@ -65,6 +85,11 @@ export function CharacterScreen() {
     setExpandedId('')
     setSelectedChar('')
     setRelOpen(false)
+    setDragPos(null)
+    dragPosRef.current = null
+    dragRef.current = null
+    panRef.current = null
+    setView({ k: 1, tx: 0, ty: 0 })
   }, [currentBookId])
 
   const sorted = useMemo(() => sortCharactersByImportance(characters), [characters])
@@ -72,6 +97,164 @@ export function CharacterScreen() {
     () => layoutGraph(characters, relations, { cx: 500, cy: 340, radius: 220, iterations: 60 }),
     [characters, relations]
   )
+
+  // 首次进入 / 新增人物时，把自动布局坐标写回人物，后续拖动只改单个节点、其余节点保持不动
+  useEffect(() => {
+    if (!currentBookId) return
+    const missing = characters.filter((c) => typeof c.x !== 'number' || typeof c.y !== 'number')
+    if (!missing.length) return
+    const l = layoutGraph(characters, relations, { cx: 500, cy: 340, radius: 220, iterations: 60 })
+    for (const c of missing) {
+      const node = l.nodes.find((n) => n.id === c.id)
+      if (node) updateCharacter(c.id, { x: Math.round(node.x * 10) / 10, y: Math.round(node.y * 10) / 10 })
+    }
+  }, [currentBookId, characters, relations, updateCharacter])
+
+  // 舞台几何：viewBox 1000×680 以 xMidYMid meet 适配到 graphW×graphH
+  const baseScale = Math.min(graphW / 1000, graphH / 680)
+  const geom: GraphGeom = {
+    baseScale,
+    offX: (graphW - 1000 * baseScale) / 2,
+    offY: (graphH - 680 * baseScale) / 2,
+  }
+
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+  const viewRef = useRef(view)
+  viewRef.current = view
+  const geomRef = useRef(geom)
+  geomRef.current = geom
+  const dragPosRef = useRef<{ id: string; x: number; y: number } | null>(null)
+  const dragRef = useRef<{
+    id: string
+    offX: number
+    offY: number
+    startX: number
+    startY: number
+    moved: boolean
+  } | null>(null)
+  const panRef = useRef<{ startX: number; startY: number; startTx: number; startTy: number; moved: boolean } | null>(
+    null
+  )
+  const updateCharRef = useRef(updateCharacter)
+  updateCharRef.current = updateCharacter
+
+  function finishGesture() {
+    const d = dragRef.current
+    dragRef.current = null
+    panRef.current = null
+    if (d && d.moved) {
+      const cur = dragPosRef.current
+      if (cur && cur.id === d.id) {
+        updateCharRef.current(d.id, {
+          x: Math.round(cur.x * 10) / 10,
+          y: Math.round(cur.y * 10) / 10,
+        })
+      }
+      dragPosRef.current = null
+      setDragPos(null)
+    }
+  }
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (evt) => {
+          const ne = evt.nativeEvent as unknown as { locationX?: number; locationY?: number }
+          const sx = typeof ne.locationX === 'number' ? ne.locationX : 0
+          const sy = typeof ne.locationY === 'number' ? ne.locationY : 0
+          const w = toWorld(sx, sy, geomRef.current, viewRef.current)
+          const nodes = layoutRef.current.nodes
+          let hit: (typeof nodes)[number] | null = null
+          for (let i = nodes.length - 1; i >= 0; i--) {
+            const n = nodes[i]
+            const p = dragPosRef.current && dragPosRef.current.id === n.id ? dragPosRef.current : n
+            if (Math.hypot(p.x - w.x, p.y - w.y) <= n.radius + 10) {
+              hit = n
+              break
+            }
+          }
+          if (hit) {
+            setSelectedChar(hit.id)
+            dragRef.current = {
+              id: hit.id,
+              offX: hit.x - w.x,
+              offY: hit.y - w.y,
+              startX: sx,
+              startY: sy,
+              moved: false,
+            }
+            panRef.current = null
+          } else {
+            dragRef.current = null
+            panRef.current = {
+              startX: sx,
+              startY: sy,
+              startTx: viewRef.current.tx,
+              startTy: viewRef.current.ty,
+              moved: false,
+            }
+          }
+        },
+        onPanResponderMove: (evt) => {
+          const ne = evt.nativeEvent as unknown as { locationX?: number; locationY?: number }
+          if (typeof ne.locationX !== 'number' || typeof ne.locationY !== 'number') return
+          const sx = ne.locationX
+          const sy = ne.locationY
+          const d = dragRef.current
+          if (d) {
+            if (!d.moved && Math.hypot(sx - d.startX, sy - d.startY) < 5) return
+            d.moved = true
+            const w = toWorld(sx, sy, geomRef.current, viewRef.current)
+            const pos = { id: d.id, x: w.x + d.offX, y: w.y + d.offY }
+            dragPosRef.current = pos
+            setDragPos(pos)
+            return
+          }
+          const p = panRef.current
+          if (p) {
+            const dx = sx - p.startX
+            const dy = sy - p.startY
+            if (!p.moved && Math.hypot(dx, dy) < 5) return
+            p.moved = true
+            const bs = geomRef.current.baseScale || 1
+            setView((v) => ({ ...v, tx: p.startTx + dx / bs, ty: p.startTy + dy / bs }))
+          }
+        },
+        onPanResponderRelease: () => finishGesture(),
+        onPanResponderTerminate: () => finishGesture(),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  )
+
+  function zoomByDelta(delta: number) {
+    setView((v) => {
+      const nk = Math.min(2.4, Math.max(0.5, +(v.k + delta).toFixed(2)))
+      if (nk === v.k) return v
+      const ratio = nk / v.k
+      return { k: nk, tx: v.tx * ratio, ty: v.ty * ratio }
+    })
+  }
+
+  function resetView() {
+    setView({ k: 1, tx: 0, ty: 0 })
+  }
+
+  /** 自动排布：按人物顺序重新摆成环形并写回坐标（覆盖手动拖动结果）。 */
+  function reflow() {
+    const n = characters.length
+    characters.forEach((c, i) => {
+      const angle = (i / Math.max(1, n)) * Math.PI * 2 - Math.PI / 2
+      updateCharacter(c.id, {
+        x: Math.round(500 + Math.cos(angle) * 220),
+        y: Math.round(340 + Math.sin(angle) * 220),
+      })
+    })
+  }
 
   function onAdd() {
     const c = addCharacter(newName)
@@ -112,8 +295,8 @@ export function CharacterScreen() {
     ])
   }
 
-  const vw = 1000 / zoom
-  const vh = 680 / zoom
+  const posOf = (n: { id: string; x: number; y: number }) =>
+    dragPos && dragPos.id === n.id ? { x: dragPos.x, y: dragPos.y } : { x: n.x, y: n.y }
 
   return (
     <View style={styles.root}>
@@ -256,96 +439,140 @@ export function CharacterScreen() {
       ) : (
         <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
           <View style={styles.graphToolbar}>
-            <Btn label="－" small onPress={() => setZoom((z) => Math.max(0.5, +(z - 0.2).toFixed(2)))} style={{ marginRight: 6 }} />
-            <Btn label="＋" small onPress={() => setZoom((z) => Math.min(2.4, +(z + 0.2).toFixed(2)))} style={{ marginRight: 6 }} />
-            <Btn label="重置" small onPress={() => setZoom(1)} style={{ marginRight: 8 }} />
-            <Text style={styles.dim}>缩放 {Math.round(zoom * 100)}% · 点击节点可查看</Text>
+            <Btn
+              label="－"
+              small
+              onPress={() => zoomByDelta(-0.2)}
+              style={{ marginRight: 6 }}
+              accessibilityLabel="缩小关系图"
+            />
+            <Btn
+              label="＋"
+              small
+              onPress={() => zoomByDelta(0.2)}
+              style={{ marginRight: 6 }}
+              accessibilityLabel="放大关系图"
+            />
+            <Btn label="重置视图" small onPress={resetView} style={{ marginRight: 6 }} accessibilityLabel="重置视图" />
+            <Btn label="自动排布" small onPress={reflow} style={{ marginRight: 8 }} accessibilityLabel="自动排布" />
+            <Text style={styles.dim}>
+              缩放 {Math.round(view.k * 100)}% · 拖动节点移动 · 空白处拖动平移
+            </Text>
           </View>
-          <View style={styles.graphBox}>
+          <View
+            style={[styles.graphStage, { width: graphW, height: graphH }]}
+            accessibilityLabel="关系图舞台"
+            {...panResponder.panHandlers}
+          >
             {layout.nodes.length ? (
-              <Svg width={graphW} height={graphH} viewBox={`${500 - vw / 2} ${340 - vh / 2} ${vw} ${vh}`}>
-                {layout.edges.map((e) => {
-                  const a = layout.nodes.find((n) => n.id === e.from)
-                  const b = layout.nodes.find((n) => n.id === e.to)
-                  if (!a || !b) return null
-                  return (
-                    <Line
-                      key={e.id}
-                      x1={a.x}
-                      y1={a.y}
-                      x2={b.x}
-                      y2={b.y}
-                      stroke={colors.border}
-                      strokeWidth={2}
-                    />
-                  )
-                })}
-                {layout.edges.map((e) => {
-                  const a = layout.nodes.find((n) => n.id === e.from)
-                  const b = layout.nodes.find((n) => n.id === e.to)
-                  if (!a || !b) return null
-                  return (
-                    <SvgText
-                      key={e.id + 'l'}
-                      x={(a.x + b.x) / 2}
-                      y={(a.y + b.y) / 2 - 6}
-                      textAnchor="middle"
-                      fontSize={11}
-                      fill={colors.textDim}
+              <>
+                <View pointerEvents="none" style={styles.graphCanvas}>
+                  <Svg
+                    width={graphW}
+                    height={graphH}
+                    viewBox="0 0 1000 680"
+                    preserveAspectRatio="xMidYMid meet"
+                  >
+                    <G
+                      transform={`translate(${500 + view.tx} ${340 + view.ty}) scale(${view.k}) translate(-500 -340)`}
                     >
-                      {e.label || e.kind}
-                    </SvgText>
-                  )
-                })}
-                {layout.nodes.map((n) => {
-                  const selected = selectedChar === n.id
-                  return (
-                    <React.Fragment key={n.id}>
-                      <Circle
-                        cx={n.x}
-                        cy={n.y}
-                        r={n.radius}
-                        fill={n.color}
-                        stroke={selected ? colors.accent : colors.panel}
-                        strokeWidth={selected ? 4 : 2}
-                        onPress={() => setSelectedChar(n.id)}
-                      />
-                      <SvgText
-                        x={n.x}
-                        y={n.y + 4}
-                        textAnchor="middle"
-                        fontSize={n.radius >= 27 ? 12 : 10}
-                        fill={colors.white}
-                        pointerEvents="none"
-                      >
-                        {n.name.slice(0, n.importance === '龙套' ? 1 : 2)}
-                      </SvgText>
-                      <SvgText
-                        x={n.x}
-                        y={n.y + n.radius + 16}
-                        textAnchor="middle"
-                        fontSize={11}
-                        fill={colors.text}
-                        pointerEvents="none"
-                      >
-                        {n.name}
-                      </SvgText>
-                      {n.importance ? (
-                        <SvgText
-                          x={n.x}
-                          y={n.y + n.radius + 29}
-                          textAnchor="middle"
-                          fontSize={10}
-                          fill={colors.textDim}
-                          pointerEvents="none"
-                        >
-                          {n.importance}
-                        </SvgText>
-                      ) : null}
-                    </React.Fragment>
-                  )
-                })}
-              </Svg>
+                      {layout.edges.map((e) => {
+                        const a0 = layout.nodes.find((n) => n.id === e.from)
+                        const b0 = layout.nodes.find((n) => n.id === e.to)
+                        if (!a0 || !b0) return null
+                        const a = posOf(a0)
+                        const b = posOf(b0)
+                        return (
+                          <Line
+                            key={e.id}
+                            x1={a.x}
+                            y1={a.y}
+                            x2={b.x}
+                            y2={b.y}
+                            stroke={colors.border}
+                            strokeWidth={2}
+                          />
+                        )
+                      })}
+                      {layout.edges.map((e) => {
+                        const a0 = layout.nodes.find((n) => n.id === e.from)
+                        const b0 = layout.nodes.find((n) => n.id === e.to)
+                        if (!a0 || !b0) return null
+                        const a = posOf(a0)
+                        const b = posOf(b0)
+                        return (
+                          <SvgText
+                            key={e.id + 'l'}
+                            x={(a.x + b.x) / 2}
+                            y={(a.y + b.y) / 2 - 6}
+                            textAnchor="middle"
+                            fontSize={11}
+                            fill={colors.textDim}
+                          >
+                            {e.label || e.kind}
+                          </SvgText>
+                        )
+                      })}
+                      {layout.nodes.map((n) => {
+                        const p = posOf(n)
+                        const selected = selectedChar === n.id
+                        const dragging = dragPos?.id === n.id
+                        return (
+                          <G key={n.id}>
+                            <Circle
+                              cx={p.x}
+                              cy={p.y}
+                              r={n.radius}
+                              fill={n.color}
+                              stroke={selected ? colors.accent : colors.panel}
+                              strokeWidth={selected ? 4 : 2}
+                              opacity={dragging ? 0.85 : 1}
+                            />
+                            <SvgText
+                              x={p.x}
+                              y={p.y + 4}
+                              textAnchor="middle"
+                              fontSize={n.radius >= 27 ? 12 : 10}
+                              fill={colors.white}
+                              pointerEvents="none"
+                            >
+                              {n.name.slice(0, n.importance === '龙套' ? 1 : 2)}
+                            </SvgText>
+                            <SvgText
+                              x={p.x}
+                              y={p.y + n.radius + 16}
+                              textAnchor="middle"
+                              fontSize={11}
+                              fill={colors.text}
+                              pointerEvents="none"
+                            >
+                              {n.name}
+                            </SvgText>
+                            {n.importance ? (
+                              <SvgText
+                                x={p.x}
+                                y={p.y + n.radius + 29}
+                                textAnchor="middle"
+                                fontSize={10}
+                                fill={colors.textDim}
+                                pointerEvents="none"
+                              >
+                                {n.importance}
+                              </SvgText>
+                            ) : null}
+                          </G>
+                        )
+                      })}
+                    </G>
+                  </Svg>
+                </View>
+                <View pointerEvents="none" style={styles.graphLegend}>
+                  <Text style={styles.dim}>
+                    {layout.nodes.length} 人 · {relations.length} 条关系
+                    {selectedChar ? ` · 已选 ${nameOf(selectedChar)}` : ''}
+                  </Text>
+                </View>
+              </>
             ) : (
               <EmptyHint>还没有人物。先在「人物卡片」添加人物，再回来查看关系图。</EmptyHint>
             )}
@@ -443,7 +670,7 @@ const styles = StyleSheet.create({
   rowEnd: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 10 },
   sectionTitle: { fontSize: 14, fontWeight: '700', color: colors.text },
   graphToolbar: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 },
-  graphBox: {
+  graphStage: {
     backgroundColor: colors.panel,
     borderWidth: 1,
     borderColor: colors.border,
@@ -451,8 +678,10 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 4,
+    alignSelf: 'center',
   },
+  graphCanvas: { position: 'absolute', left: 0, top: 0, right: 0, bottom: 0 },
+  graphLegend: { position: 'absolute', left: 8, bottom: 6 },
   relRow: {
     flexDirection: 'row',
     alignItems: 'center',
