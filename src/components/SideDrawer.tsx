@@ -5,9 +5,7 @@ import {
   Easing,
   Modal,
   PanResponder,
-  Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -47,13 +45,8 @@ const DrawerBody = React.memo(function DrawerBody({
           <Text style={styles.closeText}>关闭</Text>
         </Pressable>
       </View>
-      <ScrollView
-        keyboardShouldPersistTaps="handled"
-        keyboardDismissMode={Platform.OS === 'web' ? 'none' : 'on-drag'}
-        contentContainerStyle={styles.scrollContent}
-      >
-        {children}
-      </ScrollView>
+      {/* 内容区滚动由目录面板自己持有（ScrollView 放在 CatalogPanel 内，便于按滚动位置渐进渲染章节行） */}
+      <View style={styles.body}>{children}</View>
     </View>
   )
 })
@@ -272,7 +265,7 @@ const styles = StyleSheet.create({
     elevation: 12,
   },
   panelInner: { flex: 1, userSelect: 'none' },
-  scrollContent: { padding: spacing.lg, paddingTop: spacing.sm, paddingBottom: spacing.lg, userSelect: 'none' },
+  body: { flex: 1 },
   head: {
     flexDirection: 'row',
     alignItems: 'center',
