@@ -4,6 +4,7 @@
   "main": "index.ts",
   "dependencies": {
     "@react-native-async-storage/async-storage": "2.2.0",
+    "@tencent-ai/workbuddy-cloud-sdk": "^0.1.4-dev.7a7e653.202612091055",
     "docx": "^9.19.0",
     "expo": "~58.1.4",
     "expo-clipboard": "~58.0.4",

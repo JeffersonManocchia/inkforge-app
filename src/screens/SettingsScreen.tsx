@@ -1,9 +1,10 @@
-/** 设置页：全局统一的 AI 配置（BYOK）入口、Word 导出与本地存储说明。 */
+/** 设置页：云端同步、全局统一的 AI 配置（BYOK）入口、Word 导出与本地存储说明。 */
 import React, { useState } from 'react'
-import { ScrollView, StyleSheet, Text, View } from 'react-native'
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { aiProviderPreset, isAiConfigured, useAi } from '../ai'
 import { notice } from '../confirm'
 import { selectCurrentBook, selectCurrentChapter, useProject } from '../store'
+import { useSync } from '../sync'
 import { colors, radius, spacing } from '../theme'
 import { Btn } from '../ui'
 import {
@@ -12,6 +13,12 @@ import {
   exportStoryNodesWord,
   type ExportResult,
 } from '../wordExport'
+
+function fmtSyncTime(ts: number): string {
+  const d = new Date(ts)
+  const p = (x: number) => String(x).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
 
 function maskKey(key: string): string {
   const k = key.trim()
@@ -44,6 +51,14 @@ export function SettingsScreen() {
   const [exporting, setExporting] = useState<'' | 'chapter' | 'book' | 'nodes'>('')
   const [exportStatus, setExportStatus] = useState<{ ok: boolean; text: string } | null>(null)
 
+  const syncUser = useSync((s) => s.user)
+  const syncing = useSync((s) => s.syncing)
+  const autoSync = useSync((s) => s.autoSync)
+  const lastSyncAt = useSync((s) => s.lastSyncAt)
+  const syncStatusText = useSync((s) => s.statusText)
+  const syncSummary = useSync((s) => s.summary)
+  const syncError = useSync((s) => s.lastError)
+
   async function runExport(kind: 'chapter' | 'book' | 'nodes') {
     if (exporting) return
     setExporting(kind)
@@ -69,10 +84,96 @@ export function SettingsScreen() {
     <View style={styles.root}>
       <View style={styles.top}>
         <Text style={styles.title}>设置</Text>
-        <Text style={styles.subtitle}>AI 配置与本地存储</Text>
+        <Text style={styles.subtitle}>云同步、AI 配置与本地存储</Text>
       </View>
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.content}>
+        <View style={styles.card} accessibilityLabel="云端同步">
+          <View style={styles.cardHead}>
+            <Text style={styles.cardTitle}>云端同步</Text>
+            <View style={[styles.badge, syncUser ? styles.badgeOn : styles.badgeOff]}>
+              <Text style={[styles.badgeText, syncUser ? { color: colors.success } : { color: colors.textDim }]}>
+                {syncUser ? '已登录' : '未登录'}
+              </Text>
+            </View>
+          </View>
+
+          {syncUser ? (
+            <>
+              <Text style={styles.desc}>
+                与桌面端按条目双向同步作品与设定；两端同时改动同一项时保留较新版本，另一方另存为「云端冲突副本」。
+              </Text>
+              <View style={styles.infoBox}>
+                <InfoRow label="账号" value={syncUser.email || syncUser.name || syncUser.id.slice(0, 8)} />
+                <InfoRow label="上次同步" value={lastSyncAt ? fmtSyncTime(lastSyncAt) : '尚未同步'} />
+                <InfoRow label="状态" value={syncStatusText} />
+                {syncSummary ? (
+                  <InfoRow
+                    label="上次结果"
+                    value={`上传 ${syncSummary.pushed} 项 · 更新 ${syncSummary.applied} 项${
+                      syncSummary.conflicts ? ` · 冲突 ${syncSummary.conflicts} 个` : ''
+                    }`}
+                  />
+                ) : null}
+              </View>
+              <View style={styles.syncBtns}>
+                <Btn
+                  label={syncing ? '正在同步…' : '立即同步'}
+                  kind="primary"
+                  disabled={syncing}
+                  onPress={() => {
+                    void useSync.getState().syncNow()
+                  }}
+                  accessibilityLabel="立即同步"
+                  style={{ marginRight: 8 }}
+                />
+                <Btn
+                  label="退出登录"
+                  small
+                  disabled={syncing}
+                  onPress={() => {
+                    void useSync.getState().signOut()
+                  }}
+                  accessibilityLabel="退出云端登录"
+                />
+              </View>
+              <Pressable
+                onPress={() => useSync.getState().setAutoSync(!autoSync)}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: autoSync }}
+                accessibilityLabel="自动同步"
+                style={styles.switchRow}
+              >
+                <View style={[styles.checkbox, autoSync && styles.checkboxOn]}>
+                  <Text style={styles.checkMark}>{autoSync ? '✓' : ''}</Text>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.switchTitle}>自动同步</Text>
+                  <Text style={styles.switchHint}>本地改动后自动上传，回到前台时自动拉取云端变更；关闭后仅手动同步。</Text>
+                </View>
+              </Pressable>
+              {syncError ? (
+                <Text style={styles.syncError} accessibilityLabel="同步错误">
+                  最近错误：{syncError}
+                </Text>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <Text style={styles.desc}>
+                登录后可在手机与电脑间同步作品与设定（书与卷章正文、人物、关系、大纲、小说节点、灵感、时光机、收藏名、自定义预设与写作设置），冲突自动保留副本。
+              </Text>
+              <Btn
+                label="登录云端"
+                kind="primary"
+                onPress={() => useSync.getState().openSheet()}
+                accessibilityLabel="登录云端"
+              />
+              <Text style={styles.syncHint}>未登录时作品只保存在本机，不会上传云端。</Text>
+            </>
+          )}
+        </View>
+
         <View style={styles.card} accessibilityLabel="AI 配置">
           <View style={styles.cardHead}>
             <Text style={styles.cardTitle}>AI 配置（BYOK）</Text>
@@ -160,9 +261,11 @@ export function SettingsScreen() {
 
         <View style={styles.card} accessibilityLabel="本地存储与隐私">
           <Text style={styles.cardTitle}>本地存储与隐私</Text>
-          <Text style={styles.bullet}>• 作品草稿保存在本机，不会自动上传云端。</Text>
           <Text style={styles.bullet}>
-            • AI 配置单独保存在本机独立存储里，不写入草稿，也不随草稿导出。
+            • 作品草稿默认只保存在本机；只有在你登录云端账号并开启同步后，才会同步到云端。
+          </Text>
+          <Text style={styles.bullet}>
+            • AI 配置单独保存在本机独立存储里，不写入草稿，也不随草稿导出或同步。
           </Text>
           <Text style={styles.bullet}>
             • 使用 AI 功能时，相关章节正文会直接发送到你配置的服务商接口，费用由服务商按实际用量计算。
@@ -218,5 +321,25 @@ const styles = StyleSheet.create({
   exportBtns: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 2 },
   exportMeta: { fontSize: 11.5, color: colors.textDim, lineHeight: 17, marginBottom: 4 },
   exportStatus: { fontSize: 12, color: colors.success, lineHeight: 18, marginTop: 2 },
+  syncBtns: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', marginTop: 2 },
+  switchRow: { flexDirection: 'row', alignItems: 'flex-start', marginTop: spacing.md },
+  checkbox: {
+    width: 20,
+    height: 20,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 8,
+    marginTop: 1,
+  },
+  checkboxOn: { backgroundColor: colors.accent, borderColor: colors.accent },
+  checkMark: { color: colors.white, fontSize: 12, fontWeight: '700', lineHeight: 16 },
+  switchTitle: { fontSize: 13, fontWeight: '600', color: colors.text },
+  switchHint: { fontSize: 11, color: colors.textDim, lineHeight: 16, marginTop: 2 },
+  syncHint: { fontSize: 11, color: colors.textDim, lineHeight: 16, marginTop: spacing.sm },
+  syncError: { fontSize: 11.5, color: colors.danger, lineHeight: 17, marginTop: spacing.sm },
   foot: { fontSize: 11, color: colors.textDim, textAlign: 'center', marginTop: spacing.sm },
 })

@@ -963,3 +963,83 @@ npx expo export --platform android
 2. **Word 导出**：设置页三个按钮分别导出，原生端应弹出系统分享面板并能另存到「文件」或发送到 WPS / 微信；用 WPS / Word 打开检查本章标题与正文、全书封面（书名 + 作者）与按卷分页、细纲的卷分组 / 未分卷 / 节点元信息 / 伏笔回收；切换没有章节或没有节点的书时对应按钮应禁用；注意 `Paths.cache` 为临时目录（应用被系统清理缓存后文件可能失效，属预期）。
 3. **关系图**：点按节点应选中并高亮、不移动；按住节点拖动应跟手、松手后位置保留，杀掉应用重开后仍在；空白处拖动应平移视图（连同连线与标签）；平移 / 缩放后再拖节点落点不应偏位；「＋ / － / 重置视图 / 自动排布」正常；在页面内上下滚动与拖拽关系图手势是否冲突（手柄区域外应能正常滚动页面，拖节点 / 空白处不应带动整页滚动）。
 4. **360 宽小屏**：灵感页头部两按钮、归纳弹层三个范围选项、设置页 Word 导出卡片、关系图舞台均不应溢出或横向滚动。
+
+## 17. 云端同步：两端统一双向同步（分支 `feat/cloud-sync`，2026-12-22 晚～23 凌晨）
+
+**作者指示**：离线功能已差不多，转做云端同步；两项拍板——① **两端统一双向同步**：桌面端 + 移动端共用同一套同步引擎（放进共享 core），整库数据按条目双向合并、冲突保留副本；② **自动 + 手动**：登录后自动同步一次、本地改动后防抖自动上传、回到前台 / 启动时拉取，设置页保留「立即同步」与状态 / 上次同步时间。两端各自从当前工作分支切出 `feat/cloud-sync`（未合并）：桌面端自 `fix/char-proofread-pinyin`（`fe1482a`），移动端自 `feat/offline9-11-batch`（`a390aa9`）。
+
+**功能设计**
+
+- **云端与数据表**
+  - WorkBuddy 云服务应用「墨铸码字」`wbapp_oWwUOj1Em50yNXSWuhZeXm`，endpoint `https://inkforge-writer.app.workbuddy.host`，publishableKey `wbpk_oWwUOj1Em50yNXSWuhZeXm_Br3QAST75V4tahVlyO4iB6Dk3nYZbqtz`（与桌面端同一应用）；SDK `@tencent-ai/workbuddy-cloud-sdk`（`0.1.4-dev.7a7e653.202612091055`）。不传 `owner_id`（DB 默认 `auth.uid()`，RLS 强制）。
+  - 新表 `sync_records`：`id, owner_id, collection, item_id, data jsonb, hash text, deleted bool, client_updated_at bigint, seq bigint, updated_at timestamptz`；触发器 `sync_records_bump` 每次 upsert 自增 `seq`（增量拉取游标）；RLS 策略 `sync_records_owner_all`（仅 `owner_id = auth.uid()` 可读写）。
+  - **主键修正（本轮实测发现并修复）**：建表时主键为 `id text`，而同步行 `id = collection:itemId`（如 `setting:pomodoro`），不同账号写入同一 `id` 必然撞主键，RLS 下 `on_conflict=(owner_id,collection,item_id)` 的 upsert 无法生效。已用 `exec_sql` 迁移：删除旧主键与冗余唯一键，改为复合主键 `(owner_id, collection, item_id)`；以两个探针账号插入同一 `id='setting:pomodoro'` 成功（seq 4 / 5），探针数据已清理。旧 `books / chapters` 两表保留不动，本轮不改用、不迁移。
+  - 行格式：`id = collection:itemId`；`data` 为条目 JSON（删除行 `data = null`、`hash = ''`、`deleted = true`）；`hash = hashSyncData(data)`；`client_updated_at` 仅记录参考，冲突判定统一用条目自身 `updatedAt`。
+- **同步引擎（共享 core，纯函数、零 IO、两端同一份）**
+  - 桌面 `packages/core/src/sync/engine.ts` → 移动 `src/core/sync/engine.{js,d.ts}`（同步产物；`packages/core/src/index.ts` 与移动 `src/core/index.*` 追加导出）。
+  - 13 个集合：`book / volume / chapter / character / relation / outline / storyNode / inspiration / version / session / favoriteName / preset / setting`；设置拆 4 条（`sensitiveWords`、`pomodoro`、`feeSettings`、`chapterNumberStyle`）；内置预设不上传；其余实体按各自 id 一条。
+  - 三态比较：`base.lastSeq`（已拉取到的云端序号）+ `base.hashes`（上次同步确认的各条目哈希，含哨兵 `~absent` 未存在 / `~del` 已删除）；`stableStringify` + `hashSyncData`（键排序稳定哈希，字段顺序变化不产生伪变更）。
+  - `reconcileSync(project, base, remote, now)` 返回 `{ project, changed, push, pushedUpserts, pushedDeletes, base, conflicts, applied, adopted }`：本地改、远端未变 → 推送；远端改、本地未变 → 应用；双方都改 → 冲突：章节按 `updatedAt` 较新者胜，败者另存一章「原标题（云端冲突副本）」（同卷，id `cc<now36>`，标题后缀「（云端冲突副本）」）并作为新条目推送，其它实体同按 `updatedAt` 胜者并计数；编辑优先于删除（一方编辑、一方删除时保留编辑）。
+  - 首次同步（无基线）：云端空 → 本地全量推送（示例项目不推）；云端有数据 → 采用云端（`adopted`），不把本地示例书推上去。新基线：未变条目沿用旧哈希，`lastSeq = max(旧 lastSeq, 本次拉取最大 seq)`；推送成功后 `lastSeq` 只到拉取时的最大 seq，下次拉取会拉到自己写入的记录，哈希相同跳过并推进游标（幂等）。
+- **桌面端运行时（Electron 渲染进程）**
+  - `cloud.ts`：唯一云客户端；支持 `globalThis.__INKFORGE_CLOUD_FETCH__` 注入（仅验证用，生产环境无该全局）。`cloudAdapter.ts`：`fetchCloudUser()`（会话 user 无 email 时回落 `user.raw.email`）、`signOutCloud()`、`pullSyncRecords(sinceSeq)`（`.range` 分页，每页 200、最多 500 页）、`pushSyncRecords(records)`（每批 100，`upsert(..., { onConflict: 'owner_id,collection,item_id' })`，返回行数不足即报「云端拒绝了部分写入」）。
+  - `store.ts`：新增 `SYNC_META_KEY = 'inkforge.sync.v1'`（localStorage：`base / lastSyncAt / autoSync / userId`）；状态 `syncUser / autoSyncEnabled / lastSyncSummary`；`initCloud()` 恢复登录态，已登录且（无基线或有未同步改动）时自动同步一次；`syncNow()`：flush 落盘 → 拉取增量 → `reconcileSync` → 有变化时应用（`syncApplying` 抑制应用结果触发的自动同步）→ 推送 → 保存基线与 `lastCloudSyncAt` → 落盘；拉取失败不推进基线，推送失败保留已应用结果但基线不前进（下次重试）；`persistNow()` 成功后按 1.8s 防抖自动同步（仅主窗口、已登录、开启自动同步、确有未同步条目）；`hasUnsyncedChanges` 改为按条目哈希与基线比对（无基线时示例项目为 0、其它书全部）；`cloudSignOut()` 清基线 / 上次同步 / 会话并落盘；`App.vue` 的 `onForeground` 每 30s 最多一次：未登录但有 SDK 会话缓存时重试 `initCloud()`，已登录则自动同步并刷新编辑器与 tracker。
+  - `App.vue` 同步弹窗重写：已登录显示账号（name / email / id 前 8）、上次同步、状态文案、上次结果（上传 / 更新 / 冲突数）、开关「本地改动后自动同步，启动 / 回到应用时自动拉取」、「立即同步」、「退出登录」；未登录显示说明 + 「登录云端账号」（沿用既有邮箱验证码登录弹窗）；登录成功 toast「已登录云端账号，正在同步…」；移除旧的「上传此书 / 同步此章」手动按钮；`onMounted` 调 `initCloud()`，窗口 `focus` 触发 `onForeground`，退出前 `quitAfterSync` 改用 `syncNow()`。`db.types.ts` 增 `sync_records` 类型。
+- **移动端运行时（React Native）**
+  - `src/cloud.ts`（新增）：同一 `PUBLIC_CONFIG`；`rnAuthStorage` 为 SDK 的同步 storage 接口做「内存镜像 + AsyncStorage JSON 持久化」（SDK 会话键 `workbuddy-cloud.session.<publishableKey>`）；`getCloud()` 先载入镜像再懒建客户端。
+  - `src/cloudAdapter.ts`（新增）：与桌面同语义的 `fetchCloudUser / signOutCloud / pullSyncRecords / pushSyncRecords`。`src/syncBus.ts`（新增）：`setLocalChangeListener / notifyLocalChange`，让 store 不反向依赖 sync。
+  - `src/sync.ts`（新增）：AsyncStorage 存 `inkforge.sync.v1`（`{ base, lastSyncAt, autoSync, userId }`）；zustand `useSync`：`initialized / user / syncing / autoSync / lastSyncAt / statusText / lastError / summary / sheetOpen`，方法 `init / openSheet / closeSheet / syncNow / sendCode / verifyCode / signOut / setAutoSync`；`init()` 绑定本地改动监听并恢复登录态与自动同步；本地改动后 2s 防抖自动上传；`foregroundSync()` 回前台 30s 节流拉取（未登录时尝试恢复会话），`backgroundSync()` 退后台补一次待上传；`sendCode → sendOtp`，`verifyCode → verifyOtp → fetchCloudUser → syncNow`。
+  - `src/store.ts`：新增 `applyMergedProject(project)`（空书重建示例书、保留当前书 / 章、合并预设与设置、清洗节点 / 会话等）、导出 `snapshotProject()`；`persist()` 通知本地改动；`updateContent` 触发编辑时删除 `contentHtml`，避免同步来桌面富文本后移动端纯文本编辑不一致。
+  - `src/components/CloudSheet.tsx`（新增）：邮箱 + 验证码登录底部弹层（邮箱正则校验、发送后出现验证码框、可重发、错误红 / 成功绿提示）；`src/ui.tsx` 的 `Field` 支持 `accessibilityLabel`。
+  - `SettingsScreen.tsx`：顶部新增「云端同步」卡片：已登录显示账号 / 上次同步（`YYYY-MM-DD HH:mm` 或「尚未同步」）/ 状态 / 上次结果（`上传 N 项 · 更新 M 项 · 冲突 K 个`）、`立即同步`、`退出登录`、`自动同步` 开关（`accessibilityRole="switch"` + `aria-checked`）与最近错误；未登录显示说明 + `登录云端`；「本地存储与隐私」首条改为默认只存本机、登录并开启同步后才上云，AI 配置注明不随草稿导出或同步。
+  - `App.tsx`：启动 `useSync.getState().init()`；`AppState` 切后台先 `flush()` 再 `backgroundSync()`，回前台 `foregroundSync()`；按需挂载 `CloudSheet`。
+
+**改动**
+
+| 文件 | 改动 |
+|---|---|
+| `packages/core/src/sync/engine.ts`（桌面，新增，约 1150 行）、`engine.test.ts`（新增 17 个用例） | 同步引擎：集合定义、稳定哈希、`reconcileSync`（三态合并、冲突副本、首次 adopted、基线推进）、`extractSyncRecords` |
+| `packages/core/src/index.ts`、`packages/core/dist/` | 导出引擎并编译 |
+| `src/core/sync/engine.{js,d.ts}`、`src/core/index.{js,d.ts}`（移动，新增 / 更新） | 桌面核心产物同步 |
+| `apps/desktop/src/renderer/cloud.ts`（桌面） | 支持验证用 fetch 注入 |
+| `apps/desktop/src/renderer/cloudAdapter.ts`（桌面） | 重写：会话用户、退出、增量拉取分页、分批 upsert 与写入完整性校验 |
+| `apps/desktop/src/renderer/db.types.ts`（桌面） | 新增 `sync_records` 表类型 |
+| `apps/desktop/src/renderer/store.ts`（桌面） | 同步状态、基线持久化、`initCloud / syncNow / cloudSignOut / setAutoSyncEnabled`、防抖自动同步、前台拉取、未同步判定 |
+| `apps/desktop/src/renderer/App.vue`（桌面） | 同步弹窗重写（账号 / 上次同步 / 自动同步开关 / 立即同步 / 退出）、`onForeground`、启动恢复 |
+| `package.json` / `package-lock.json`（移动） | 新增依赖 `@tencent-ai/workbuddy-cloud-sdk` |
+| `src/cloud.ts` / `src/cloudAdapter.ts` / `src/sync.ts` / `src/syncBus.ts`（移动，新增） | 云客户端（RN 存储适配）、数据适配器、同步运行时、store↔sync 事件解耦 |
+| `src/store.ts`（移动） | `snapshotProject`、`applyMergedProject`、`persist()` 通知、`updateContent` 清 `contentHtml` |
+| `src/components/CloudSheet.tsx`（移动，新增）、`src/ui.tsx` | 邮箱验证码登录弹层；`Field` 支持 `accessibilityLabel` |
+| `src/screens/SettingsScreen.tsx`（移动） | 新增「云端同步」卡片（登录 / 状态 / 立即同步 / 自动同步 / 退出）、隐私说明更新 |
+| `App.tsx`（移动） | 启动 `init()`、前后台同步调度、按需挂载 `CloudSheet` |
+
+**Web 自动验证（无头 Chrome + 云接口 mock，移动 29/29 + 桌面 9/9）**
+
+- 验证方式：移动端 `npx expo export --platform web` 后由静态服加载 + CDP；桌面端由 Chrome 加载 `apps/desktop/out/renderer` 并注入 `window.inkforge` 桩；两端页面加载前均注入 `window.__INKFORGE_CLOUD_FETCH__` mock，模拟真实 SDK 协议（`sendOtp → POST /.cloud/auth/v1/verification`、`verifyOtp → /verification/verify`、首登 `/signup`、会话键 `workbuddy-cloud.session.<pk>`、退出 `/.cloud/auth/v1/signout`；DB `GET/POST /.cloud/database/rest/sync_records` 支持 `seq=gt.N`、分页、upsert 合并与 seq 自增，验证码固定 `123456`）。
+- 移动端 29/29：
+  - A 登录与首次上传（8 项）：未登录设置页显示「未登录」与 `登录云端`；打开邮箱验证码弹层；发码后出现验证码框；错误验证码提示「验证码不正确」；正确登录后自动首次上传 **8 条**（`book:b1`、`volume:v1`、`chapter:c1`、`chapter:c2` 与 4 条设置；内置预设、示例书未上传）；设置页显示账号与上次同步；基线 `hashes=8`（首推后 `lastSeq=0` 属设计：首次拉取为空，下次拉取本人写入记录后推进）。
+  - B 本地改动自动同步（2 项）：码字页输入新正文，约 3 秒内自动上传（mock 行 `seq=10`），无需手动点击。
+  - C 手动拉取（3 项）：mock 远端修改第二章 → 立即同步提示「同步完成：上传 1 项，更新 1 项」；拉取后基线 `lastSeq=11`；第二章正文应用为「电脑端新增一段」且第一章本地内容不受影响。
+  - D 冲突（5 项）：手机与远端先后修改同一章 → 自动同步生成副本 `chapter:ccmxyw8v3j`「第一章 落星之夜（云端冲突副本）」，云端较新版本应用到本机章节，副本保留手机端正文并上传，设置页「上次结果」显示冲突数。
+  - E 刷新恢复（2 项）：刷新后恢复登录态与基线，自动拉取远端新增人物 `ch1 萧炎` 并写入本机草稿。
+  - F 退出（1 项）：界面回未登录、本机基线清空（`{lastSeq:0,hashes:{}}`）、会话存储清空。
+  - G 新设备（5 项）：清数据首启显示示例书《我的新书》；登录后首次同步采用云端作品（本机变为《星渊纪行》）；云端行数前后均 12（示例书未推送）；拿到完整卷章（含冲突副本）与人物；设置页显示已登录与同步完成。
+  - H 360 宽（2 项）：设置页与登录弹层均 `scrollWidth=360=cw`；全程无未捕获异常 / `console.error`。
+- 桌面端 9/9：书架加载本地草稿 → 进入码字工作台 → 同步弹窗未登录说明与「登录云端账号」→ 邮箱验证码登录后首次上传 **8 条**（同移动端 8 个 id）→ `lastCloudSyncAt` 落盘且基线已保存 → 远端修改后「立即同步」应用第二章新正文并落盘 → 重命名章节（输入框 + Enter）后无需手动同步自动上传（`seq=10`，标题「第一章 落星之夜·改」）→ 退出登录回未登录并清空基线 → 无页面异常 / `console.error`。
+- 构建与单测：桌面核心 `npm test` **117/117**（新增引擎 17 个用例）；桌面 `npx vue-tsc --noEmit -p apps/desktop/tsconfig.json` 0 错、`npm run build` 通过（渲染产物更新，`cloudAdapter` 为独立 chunk）；移动 `npx tsc --noEmit` 0 错、`npx expo export --platform web` 与 `--platform android` 成功（3.4MB hbc）。
+
+**验证限制**
+
+- 云接口为页面注入 mock，覆盖了真实 SDK 的 auth 与 PostgREST 协议形状；真实云端只用 SQL 验证了表结构、复合主键与 RLS 下双账号写入同一 id。**未用真实邮箱完成真实登录、未在真实网络下写入**（邮件验证码需人工收取）。
+- 桌面端在 Chrome 中加载构建产物并注入 `window.inkforge` 桩，未启动 Electron 实机；主进程草稿原子写盘与传统同步通道以桩替代。
+- 未做字段级合并：同一章两端并发修改按整章 `updatedAt` 胜者 + 副本；`updatedAt` 取设备本地时钟，跨设备时钟偏差会影响并发胜负；收藏名不保序；旧云端 `books / chapters` 表保留未迁移。
+
+**真机复测重点**
+
+1. **两端同邮箱登录**：桌面端同步弹窗 / 移动端设置页分别用真实邮箱收验证码登录，确认首次上传条目数、账号显示、上次同步时间与上次结果；两端看到同一份云端数据。
+2. **双向自动同步**：手机改正文等约 3 秒 → 桌面回前台或点「立即同步」应看到；桌面改人物 / 节点 / 灵感 → 手机回前台应拉到；检查未修改的章节、时光机、设定不被覆盖。
+3. **同章冲突**：两端先后修改同一章（离线或关闭自动同步以制造并发）→ 后同步一端出现「原标题（云端冲突副本）」，原章为较新版本、副本保留另一版本，两端最终都有两份。
+4. **离线与重试**：断网写一段 → 恢复网络 / 回前台后自动补传；退出登录再登录应重建基线并重新比对，不重复生成副本。
+5. **新设备采用云端**：清数据 / 新装首启显示示例书 → 登录后应变为云端作品，且云端不出现示例书。
+6. **自动同步开关**：关闭后本地改动不自动上传，点「立即同步」才上传；重启应用设置仍保留。
+7. **360 宽小屏**：设置页云同步卡片、自动同步开关、登录弹层均不溢出。

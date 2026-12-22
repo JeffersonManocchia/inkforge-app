@@ -114,6 +114,7 @@ export function Field({
   secureTextEntry,
   style,
   inputStyle,
+  accessibilityLabel,
 }: {
   label?: string
   value: string
@@ -126,6 +127,7 @@ export function Field({
   secureTextEntry?: boolean
   style?: StyleProp<ViewStyle>
   inputStyle?: StyleProp<TextStyle>
+  accessibilityLabel?: string
 }) {
   return (
     <View style={[{ marginBottom: spacing.sm }, style]}>
@@ -143,6 +145,7 @@ export function Field({
         autoCapitalize={secureTextEntry ? 'none' : undefined}
         autoCorrect={secureTextEntry ? false : undefined}
         textAlignVertical={multiline ? 'top' : 'center'}
+        accessibilityLabel={accessibilityLabel}
         style={[styles.input, multiline && { minHeight: 84, paddingTop: 8 }, !editable && { opacity: 0.55 }, inputStyle]}
       />
     </View>

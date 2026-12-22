@@ -8,6 +8,7 @@ import { usePomodoro } from './src/pomodoro'
 import { formatLockResult, useLock } from './src/lock'
 import { useNodeTimer } from './src/nodeTimer'
 import { useAi } from './src/ai'
+import { backgroundSync, foregroundSync, useSync } from './src/sync'
 import { notice } from './src/confirm'
 import { colors, spacing } from './src/theme'
 import { WritingScreen } from './src/screens/WritingScreen'
@@ -17,6 +18,7 @@ import { NameScreen } from './src/screens/NameScreen'
 import { InspirationScreen } from './src/screens/InspirationScreen'
 import { SettingsScreen } from './src/screens/SettingsScreen'
 import { AiSheet } from './src/components/AiSheet'
+import { CloudSheet } from './src/components/CloudSheet'
 
 type TabKey = 'writing' | 'outline' | 'characters' | 'names' | 'inspiration' | 'settings'
 
@@ -51,6 +53,18 @@ function Root() {
     const t = setTimeout(() => setAiSheetMounted(false), 280)
     return () => clearTimeout(t)
   }, [aiSheetOpen])
+
+  // 云端登录弹层同样按需挂载（叠在设置页之上）
+  const cloudSheetOpen = useSync((s) => s.sheetOpen)
+  const [cloudSheetMounted, setCloudSheetMounted] = useState(false)
+  useEffect(() => {
+    if (cloudSheetOpen) {
+      setCloudSheetMounted(true)
+      return
+    }
+    const t = setTimeout(() => setCloudSheetMounted(false), 280)
+    return () => clearTimeout(t)
+  }, [cloudSheetOpen])
 
   // 小说节点写作计时挂在根部：切到「码字」或其它标签页时仍继续计时，每 30 秒自动累计
   useEffect(() => {
@@ -99,6 +113,8 @@ function Root() {
   useEffect(() => {
     void hydrate()
     void useAi.getState().load()
+    // 恢复云端登录态；已登录且开启自动同步时拉取 / 上传一次
+    void useSync.getState().init()
   }, [hydrate])
 
   useEffect(() => {
@@ -107,6 +123,11 @@ function Root() {
         // 切后台先结算节点计时段（计时继续走）并立刻落盘草稿
         useNodeTimer.getState().checkpoint()
         void flush()
+        // 已登录且开启自动同步时，尽量把未上传的改动补传到云端（不等待结果）
+        backgroundSync()
+      } else if (st === 'active') {
+        // 回到前台：拉取云端变更（30 秒内不重复触发）
+        foregroundSync()
       }
     })
     return () => sub.remove()
@@ -133,6 +154,8 @@ function Root() {
       </View>
       {/* 全局唯一的 AI 配置弹层：设置页与各 AI 功能入口共用（由 useAi.openSheet 打开） */}
       {aiSheetMounted ? <AiSheet visible={aiSheetOpen} onClose={() => useAi.getState().closeSheet()} /> : null}
+      {/* 云端账号登录弹层：设置页「登录云端」入口打开（由 useSync.openSheet 打开） */}
+      {cloudSheetMounted ? <CloudSheet visible={cloudSheetOpen} onClose={() => useSync.getState().closeSheet()} /> : null}
       {!keyboardUp ? (
         <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
           {TABS.map((t) => {

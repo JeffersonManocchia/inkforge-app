@@ -36,6 +36,7 @@ import {
   type WritingSession,
 } from './core'
 import { loadRaw, saveRaw } from './storage'
+import { notifyLocalChange } from './syncBus'
 
 function uid(prefix: string): string {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
@@ -240,6 +241,8 @@ interface AppState {
   hydrate: () => Promise<void>
   persist: () => void
   flush: () => Promise<void>
+  /** 应用云同步合并后的项目快照（保留当前阅读位置，按需修复当前书 / 章）。 */
+  applyMergedProject: (project: ProjectData) => void
 
   addBook: (title: string, author?: string, targetWords?: number) => Book | null
   updateBook: (bookId: string, patch: Partial<Pick<Book, 'title' | 'author' | 'targetWords'>>) => void
@@ -452,6 +455,8 @@ export const useProject = create<AppState>((set, get) => {
     persist() {
       if (!get().loaded) return
       set({ saveState: 'saving' })
+      // 通知云同步运行时：本地有改动（自动同步按其自身防抖节奏决定是否上传）
+      notifyLocalChange()
       if (saveTimer) clearTimeout(saveTimer)
       saveTimer = setTimeout(() => {
         saveTimer = null
@@ -472,6 +477,36 @@ export const useProject = create<AppState>((set, get) => {
       } catch {
         set({ saveState: 'error' })
       }
+    },
+
+    applyMergedProject(project) {
+      const s = get()
+      const incoming = (project.books ?? []) as Book[]
+      // 移动端界面默认始终有书可写：云端若已没有任何书（例如桌面端删光），本机保底重建示例书
+      const books = incoming.length ? incoming : [demoBook()]
+      const fixed = fixCurrent(books, s.currentBookId, s.currentChapterId)
+      const presets = mergePresets(project.presets)
+      set({
+        books,
+        characters: (project.characters ?? []) as Character[],
+        relations: (project.relations ?? []) as CharacterRelation[],
+        outlines: (project.outlines ?? []).map((n) => ({ ...n, children: [] })) as OutlineNode[],
+        storyNodes: sanitizeStoryNodes(project.storyNodes),
+        history: (project.history ?? []) as ChapterVersion[],
+        inspirations: (project.inspirations ?? []) as InspirationNote[],
+        presets,
+        favoriteNames: (project.favoriteNames ?? []) as GeneratedName[],
+        sensitiveWords: (project.sensitiveWords ?? [])
+          .filter((w): w is string => typeof w === 'string' && !!w.trim())
+          .map((w) => w.trim()),
+        feeSettings: mergeFeeSettings(project.feeSettings),
+        pomodoro: mergePomodoro(project.pomodoro),
+        sessions: sanitizeSessions(project.sessions),
+        chapterNumberStyle: project.chapterNumberStyle === 'arabic' ? 'arabic' : 'cn',
+        currentBookId: fixed.currentBookId,
+        currentChapterId: fixed.currentChapterId,
+        presetId: presets.some((p) => p.id === s.presetId) ? s.presetId : 'default',
+      })
     },
 
     addBook(title, author = '作者', targetWords) {
@@ -716,9 +751,12 @@ export const useProject = create<AppState>((set, get) => {
               updatedAt: now,
               volumes: b.volumes.map((v) => ({
                 ...v,
-                chapters: v.chapters.map((c) =>
-                  c.id === s.currentChapterId ? { ...c, content, updatedAt: now, rev: c.rev + 1, hash: contentHash(content) } : c
-                ),
+                chapters: v.chapters.map((c) => {
+                  if (c.id !== s.currentChapterId) return c
+                  // 移动端只编辑纯文本：丢弃可能来自桌面端的富文本 HTML，避免与正文不一致
+                  const { contentHtml: _html, ...rest } = c
+                  return { ...rest, content, updatedAt: now, rev: c.rev + 1, hash: contentHash(content) }
+                }),
               })),
             }
       )
@@ -1372,6 +1410,11 @@ function normalizeTags(raw: string[] | string): string[] {
     if (out.length >= 10) break
   }
   return out
+}
+
+/** 导出当前项目的可序列化快照（供云同步引擎抽取条目 / 计算哈希）。 */
+export function snapshotProject(): MobileProjectData {
+  return serialize(useProject.getState())
 }
 
 /** 导出当前书名/章节/字数的常用选择器（纯函数，供各页面复用）。 */

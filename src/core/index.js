@@ -12,6 +12,7 @@ export * from './characters/importance.js'
 export * from './characters/graph.js'
 export * from './stats/counter.js'
 export * from './sync/adapter.js'
+export * from './sync/engine.js'
 
 export * from './sensitive.js'
 export * from './pinyin.js'
