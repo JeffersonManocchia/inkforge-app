@@ -235,6 +235,7 @@ export function WritingScreen() {
     }
     clearTargetSel()
     clearSelOverride()
+    clearSelScroll()
     setEditorContentH(0)
     scrollYRef.current = 0
     selectionRef.current = { start: 0, end: 0 }
@@ -311,6 +312,7 @@ export function WritingScreen() {
       if (focusTimer.current) clearTimeout(focusTimer.current)
       if (caretTimer.current) clearTimeout(caretTimer.current)
       if (selTimer.current) clearTimeout(selTimer.current)
+      clearSelScroll()
       selApplyTimers.current.forEach((t) => clearTimeout(t))
     },
     []
@@ -392,6 +394,7 @@ export function WritingScreen() {
     }
     clearTargetSel()
     clearSelOverride()
+    clearSelScroll()
     editingRef.current = false
     setEditing(false)
     editorInputRef.current?.blur()
@@ -586,14 +589,17 @@ export function WritingScreen() {
     return spacing.md + y
   }
 
-  // 让光标所在行保持可见：靠下时滚到距视口底部约两行处，靠上时滚到顶部留一点边距
-  function ensureCaretVisible(animated = true) {
+  // 让光标 / 选区端点所在行保持可见：靠下时滚到距视口底部约两行处，靠上时滚到顶部留一点边距
+  function ensureCaretVisible(animated = true, index?: number) {
     if (!editingRef.current) return
     // 只用键盘上方真正可见的高度：覆盖式键盘遮住的底部不算可视区，避免刚滚完就又被键盘挡住
     const viewH = editorViewport.h - kbOverlap
     if (viewH <= 0) return
     const content = chapter?.content ?? ''
-    const caretY = estimateCaretTop(content, selectionRef.current.start)
+    const sel = selectionRef.current
+    // 未指定时：有选区取选区末端，无选区取光标位置
+    const pos = index ?? (sel.end > sel.start ? sel.end : sel.start)
+    const caretY = estimateCaretTop(content, pos)
     const lineH = Math.max(14, lineHeight)
     const topPad = lineH
     const bottomPad = lineH * 2.2
@@ -617,6 +623,42 @@ export function WritingScreen() {
       caretTimer.current = null
       ensureCaretRef.current(animated)
     }, delay)
+  }
+
+  // 选区拖动时的滚动节流：拖动手柄会连续触发选区变化，不能每次重置防抖（否则拖动过程中一直不滚），
+  // 改为最多每 48ms 滚一次，始终使用最新的端点位置，不让文字被键盘边缘挡住
+  const selScrollRef = useRef<{ timer: ReturnType<typeof setTimeout> | null; index: number; at: number }>({
+    timer: null,
+    index: 0,
+    at: 0,
+  })
+  function clearSelScroll() {
+    if (selScrollRef.current.timer) {
+      clearTimeout(selScrollRef.current.timer)
+      selScrollRef.current.timer = null
+    }
+  }
+  function scheduleSelectionScroll(index: number) {
+    const st = selScrollRef.current
+    st.index = index
+    if (st.timer) return
+    const wait = Math.max(0, 48 - (Date.now() - st.at))
+    st.timer = setTimeout(() => {
+      st.timer = null
+      st.at = Date.now()
+      ensureCaretRef.current(false, st.index)
+    }, wait)
+  }
+
+  /** 选区变化时判断用户正在拖动哪一端：拖动末端手柄取 end，拖动起点手柄取 start；无选区取光标。 */
+  function pickMovedEndpoint(sel: { start: number; end: number }, prev: { start: number; end: number }): number {
+    if (sel.start === sel.end) return sel.start
+    const startMoved = sel.start !== prev.start
+    const endMoved = sel.end !== prev.end
+    if (endMoved && !startMoved) return sel.end
+    if (startMoved && !endMoved) return sel.start
+    // 两端同时变化（新建选区 / 全选等）：优先保证后端点（通常为选区终点）可见
+    return sel.end
   }
 
   function onEditorFocus() {
@@ -767,18 +809,19 @@ export function WritingScreen() {
         <Text style={styles.chapterWords}>{chapterWords} 字</Text>
       </View>
 
-      {/* 工具区固定两行（不隐藏按钮）：第一行排版预设与一键排版，第二行 AI 润色 / AI 续写 */}
+      {/* 工具区固定两行：第一行 AI 润色 / AI 续写（放在最上方，远离正文选区与系统选择菜单，避免被复制 / 粘贴浮条遮挡）；
+          第二行排版预设与一键排版 */}
       <View style={styles.toolbar}>
+        <View style={styles.toolbarRow}>
+          <Btn label="AI 润色" small onPress={openPolish} style={styles.toolbarBtn} accessibilityLabel="AI 润色" />
+          <Btn label="AI 续写" small onPress={openContinue} style={styles.toolbarBtn} accessibilityLabel="AI 续写" />
+          <Text style={styles.toolbarHint}>支持整章 / 选区润色与末尾续写</Text>
+        </View>
         <View style={styles.toolbarRow}>
           {presets.map((p) => (
             <Chip key={p.id} label={p.name} active={p.id === presetId} onPress={() => setPresetId(p.id)} />
           ))}
           <Btn label="一键排版" small kind="primary" onPress={() => formatCurrent()} style={styles.toolbarBtn} />
-        </View>
-        <View style={styles.toolbarRow}>
-          <Btn label="AI 润色" small onPress={openPolish} style={styles.toolbarBtn} accessibilityLabel="AI 润色" />
-          <Btn label="AI 续写" small onPress={openContinue} style={styles.toolbarBtn} accessibilityLabel="AI 续写" />
-          <Text style={styles.toolbarHint}>支持整章 / 选区润色与末尾续写</Text>
         </View>
       </View>
 
@@ -834,10 +877,14 @@ export function WritingScreen() {
                 const cur = selOverrideRef.current
                 // 受控 selection 生效前的旧事件忽略，避免覆盖刚估算的落点
                 if (cur && (sel.start !== cur.start || sel.end !== cur.end)) return
+                const prev = selectionRef.current
                 selectionRef.current = sel
                 if (sel.start !== sel.end) selectionAtRef.current = Date.now()
                 if (cur) clearSelOverride()
-                if (editingRef.current && kbHeightRef.current > 0) scheduleEnsureCaret(true, 30)
+                // 光标移动 / 选区手柄拖动：把变化的那一端滚到键盘上方，长段落末尾被键盘遮住时文字会随拖动上移
+                if (editingRef.current) {
+                  scheduleSelectionScroll(pickMovedEndpoint(sel, prev))
+                }
               }}
               onBlur={onEditorBlur}
               onFocus={onEditorFocus}
