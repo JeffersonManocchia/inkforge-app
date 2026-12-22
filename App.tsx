@@ -6,6 +6,7 @@ import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-
 import { useProject } from './src/store'
 import { usePomodoro } from './src/pomodoro'
 import { formatLockResult, useLock } from './src/lock'
+import { useNodeTimer } from './src/nodeTimer'
 import { notice } from './src/confirm'
 import { colors, spacing } from './src/theme'
 import { WritingScreen } from './src/screens/WritingScreen'
@@ -34,6 +35,14 @@ function Root() {
   const pomoRunning = usePomodoro((s) => s.running)
   const lockActive = useLock((s) => s.active)
   const lockFinished = useLock((s) => s.finished)
+  const nodeTimerStartedAt = useNodeTimer((s) => s.startedAt)
+
+  // 小说节点写作计时挂在根部：切到「码字」或其它标签页时仍继续计时，每 30 秒自动累计
+  useEffect(() => {
+    if (!nodeTimerStartedAt) return
+    const t = setInterval(() => useNodeTimer.getState().tick(), 1000)
+    return () => clearInterval(t)
+  }, [nodeTimerStartedAt])
 
   // 番茄钟计时器挂在根部：关闭统计弹层 / 切换底部标签页时仍继续走时，到点自动记录番茄
   useEffect(() => {
@@ -78,7 +87,11 @@ function Root() {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (st) => {
-      if (st === 'background' || st === 'inactive') void flush()
+      if (st === 'background' || st === 'inactive') {
+        // 切后台先结算节点计时段（计时继续走）并立刻落盘草稿
+        useNodeTimer.getState().checkpoint()
+        void flush()
+      }
     })
     return () => sub.remove()
   }, [flush])
