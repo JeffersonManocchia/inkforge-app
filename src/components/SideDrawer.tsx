@@ -18,11 +18,14 @@ import { colors, radius, spacing } from '../theme'
 
 type DrawerPanHandlers = ReturnType<typeof PanResponder.create>['panHandlers']
 
-// 真机上用原生驱动跑 transform / opacity（挂在 UI 线程，不被目录内容挂载与 JS 线程拖慢）；Web 端只支持 JS 驱动
-const USE_NATIVE_DRIVER = Platform.OS !== 'web'
+// 动画统一走 JS 驱动：Android 原生驱动（useNativeDriver: true）下，动画自然结束后 JS 侧没有 _animation，
+// 此时 Animated.Value.stopAnimation(callback) 走原生 getValue，而 single-op 批处理队列在没有动画 stop 时不会 flush，
+// 回调永不触发 → 关闭动画与卸载不执行（真机表现为「点击关闭无效」）。JS 驱动的 stopAnimation 回调是同步的、值精确；
+// 目录内容已在双 rAF（挂载完成）后起动画，220~280ms 位移 / 透明度动画足够均匀，且与 Web 端验证路径一致。
 const OPEN_DURATION = 280
 const CLOSE_DURATION = 220
 const SNAP_BACK_DURATION = 180
+const CLOSE_MIN_DURATION = 90
 
 // 单独 memo：Animated 每帧更新时避免重复渲染内部 View，否则 Web 端响应者系统会重新注册节点并中断正在进行的手势
 const DrawerBody = React.memo(function DrawerBody({
@@ -108,13 +111,13 @@ export function SideDrawer({
             toValue: 0,
             duration: OPEN_DURATION,
             easing: Easing.out(Easing.cubic),
-            useNativeDriver: USE_NATIVE_DRIVER,
+            useNativeDriver: false,
           }),
           Animated.timing(mask, {
             toValue: 1,
             duration: OPEN_DURATION,
             easing: Easing.out(Easing.quad),
-            useNativeDriver: USE_NATIVE_DRIVER,
+            useNativeDriver: false,
           }),
         ]).start()
       })
@@ -129,31 +132,46 @@ export function SideDrawer({
   useEffect(() => {
     if (visible || !mounted) return
     const token = ++tokenRef.current
+    const w = drawerWRef.current
+    let guard: ReturnType<typeof setTimeout> | null = null
+    // 卸载只认「本次关闭未被新的打开 / 拖拽取代」；不看动画 finished，并有定时器兜底，保证一定能关掉
+    const finish = () => {
+      if (guard) {
+        clearTimeout(guard)
+        guard = null
+      }
+      if (token === tokenRef.current) setMounted(false)
+    }
     tx.stopAnimation((val) => {
       if (token !== tokenRef.current) return
+      mask.stopAnimation()
       // 还在屏幕外（打开动画尚未开始 / 刚开始）直接收起，不播空动画
-      if (val >= drawerWRef.current - 1) {
+      if (val >= w - 1) {
         mask.setValue(0)
-        setMounted(false)
+        finish()
         return
       }
+      // 从当前位置滑出：已露出比例越高，剩余滑出距离越短、用时越短
+      const duration = Math.max(CLOSE_MIN_DURATION, Math.round(CLOSE_DURATION * Math.max(0, Math.min(1, (w - val) / w))))
+      guard = setTimeout(finish, duration + 120)
       Animated.parallel([
         Animated.timing(tx, {
-          toValue: drawerWRef.current,
-          duration: CLOSE_DURATION,
+          toValue: w,
+          duration,
           easing: Easing.in(Easing.cubic),
-          useNativeDriver: USE_NATIVE_DRIVER,
+          useNativeDriver: false,
         }),
         Animated.timing(mask, {
           toValue: 0,
-          duration: CLOSE_DURATION,
+          duration,
           easing: Easing.in(Easing.quad),
-          useNativeDriver: USE_NATIVE_DRIVER,
+          useNativeDriver: false,
         }),
-      ]).start(({ finished }) => {
-        if (finished && token === tokenRef.current) setMounted(false)
-      })
+      ]).start(finish)
     })
+    return () => {
+      if (guard) clearTimeout(guard)
+    }
   }, [visible, mounted, tx, mask])
 
   // 未关闭回弹：从拖拽位置滑回全开
@@ -163,13 +181,13 @@ export function SideDrawer({
         toValue: 0,
         duration: SNAP_BACK_DURATION,
         easing: Easing.out(Easing.cubic),
-        useNativeDriver: USE_NATIVE_DRIVER,
+        useNativeDriver: false,
       }),
       Animated.timing(mask, {
         toValue: 1,
         duration: SNAP_BACK_DURATION,
         easing: Easing.out(Easing.quad),
-        useNativeDriver: USE_NATIVE_DRIVER,
+        useNativeDriver: false,
       }),
     ]).start()
   }
