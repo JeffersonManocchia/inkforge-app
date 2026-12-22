@@ -111,6 +111,7 @@ export function Field({
   multiline,
   keyboardType,
   editable = true,
+  secureTextEntry,
   style,
   inputStyle,
 }: {
@@ -122,6 +123,7 @@ export function Field({
   multiline?: boolean
   keyboardType?: KeyboardTypeOptions
   editable?: boolean
+  secureTextEntry?: boolean
   style?: StyleProp<ViewStyle>
   inputStyle?: StyleProp<TextStyle>
 }) {
@@ -137,6 +139,9 @@ export function Field({
         multiline={multiline}
         keyboardType={keyboardType}
         editable={editable}
+        secureTextEntry={secureTextEntry}
+        autoCapitalize={secureTextEntry ? 'none' : undefined}
+        autoCorrect={secureTextEntry ? false : undefined}
         textAlignVertical={multiline ? 'top' : 'center'}
         style={[styles.input, multiline && { minHeight: 84, paddingTop: 8 }, !editable && { opacity: 0.55 }, inputStyle]}
       />

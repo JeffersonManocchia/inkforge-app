@@ -1,10 +1,22 @@
-/** 目录抽屉内容：手风琴式卷折叠（同时只展开一卷，默认当前章所在卷），仅渲染展开卷的章节，正文字数延后分片统计；
- *  章节可展开「整理」区做卷内排序（置顶/上移/下移/置底）与跨卷移动（移到其他卷末尾）。 */
+/** 目录抽屉内容：手风琴式卷折叠（同时只展开一卷，默认当前章所在卷），章节行按需渐进渲染（先渲染首屏，滚动到底再加载更多），
+ *  正文字数延后分片统计；章节可展开「整理」区做卷内排序（置顶/上移/下移/置底）与跨卷移动（移到其他卷末尾）。 */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Pressable, StyleSheet, Text, TextInput, View, type TextInputInstance } from 'react-native'
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type TextInputInstance,
+} from 'react-native'
 import { countChineseWords, type Book, type Chapter, type ChapterNumberStyle, type Volume } from '../core'
 import { useProject } from '../store'
-import { colors, radius } from '../theme'
+import { colors, radius, spacing } from '../theme'
 import { Btn, Segmented } from '../ui'
 import { confirmAction, notice } from '../confirm'
 
@@ -15,6 +27,31 @@ function initialExpandedId(book: Book | null, currentChapterId: string): string 
 }
 
 type CountCache = Map<string, { content: string; count: number }>
+
+// 全模块共享字数缓存：抽屉关闭会卸载 CatalogPanel，缓存放在组件外后重新打开同一卷无需重扫正文
+const COUNT_CACHE: CountCache = new Map()
+
+// 展开卷首屏渲染的章节行数 / 每次滚动加载更多追加的行数 / 距离底部多少像素提前加载
+const INITIAL_ROWS = 18
+const MORE_ROWS = 22
+const LOAD_AHEAD_PX = 420
+// 抽屉首次打开：等滑入动画（280ms，双 rAF 后起播）彻底结束后再开始字数统计，避免与动画抢 JS 线程
+const FIRST_STATS_DELAY = 360
+
+/** 读取某卷前 limit 章命中缓存的字数（用于挂载初始 state，避免打开后再触发一次全量重渲染）。 */
+function cachedCounts(book: Book | null, volumeId: string | null, limit: number): Record<string, number> {
+  const known: Record<string, number> = {}
+  if (!book || !volumeId) return known
+  const vol = book.volumes.find((v) => v.id === volumeId)
+  if (!vol) return known
+  const n = Math.min(limit, vol.chapters.length)
+  for (let i = 0; i < n; i++) {
+    const c = vol.chapters[i]
+    const hit = COUNT_CACHE.get(c.id)
+    if (hit && hit.content === (c.content ?? '')) known[c.id] = hit.count
+  }
+  return known
+}
 
 /** 卷标题：默认纯文本（避免为每一卷挂原生输入框），点击后才切换为输入框编辑。 */
 function VolumeTitle({
@@ -113,7 +150,7 @@ const ChapterRow = React.memo(function ChapterRow({
   onDeleteChapter: (id: string, title: string) => void
 }) {
   return (
-    <View>
+    <>
       <View style={[styles.chapterRow, active && styles.chapterRowActive]}>
         <Pressable style={{ flex: 1 }} accessibilityLabel={`章节 ${chapter.title}`} onPress={() => onPickChapter(chapter.id)}>
           <Text style={[styles.chapterRowTitle, active && { color: colors.accent, fontWeight: '700' }]}>{chapter.title}</Text>
@@ -192,7 +229,7 @@ const ChapterRow = React.memo(function ChapterRow({
           )}
         </View>
       ) : null}
-    </View>
+    </>
   )
 })
 
@@ -205,6 +242,7 @@ const VolumeItem = React.memo(function VolumeItem({
   wordCounts,
   allVolumes,
   opsChapterId,
+  chapterLimit,
   onToggle,
   onStartRename,
   onCommitRename,
@@ -215,6 +253,7 @@ const VolumeItem = React.memo(function VolumeItem({
   onMoveBy,
   onMoveToVolume,
   onDeleteChapter,
+  onLoadMore,
 }: {
   volume: Volume
   open: boolean
@@ -224,6 +263,8 @@ const VolumeItem = React.memo(function VolumeItem({
   wordCounts: Record<string, number>
   allVolumes: Volume[]
   opsChapterId: string | null
+  /** 展开卷当前渲染的章节行数（渐进加载，首屏不再挂载整卷） */
+  chapterLimit: number
   onToggle: (id: string) => void
   onStartRename: (id: string) => void
   onCommitRename: (id: string, title: string) => void
@@ -234,6 +275,7 @@ const VolumeItem = React.memo(function VolumeItem({
   onMoveBy: (id: string, where: ChapterMoveKind) => void
   onMoveToVolume: (id: string, volumeId: string) => void
   onDeleteChapter: (id: string, title: string) => void
+  onLoadMore: () => void
 }) {
   const hasCurrent = volume.chapters.some((c) => c.id === activeChapterId)
   const opsHere = open && opsChapterId != null && volume.chapters.some((c) => c.id === opsChapterId)
@@ -241,6 +283,8 @@ const VolumeItem = React.memo(function VolumeItem({
     () => (opsHere ? allVolumes.filter((v) => v.id !== volume.id) : EMPTY_VOLUMES),
     [opsHere, allVolumes, volume.id]
   )
+  const limit = Math.min(Math.max(0, chapterLimit), volume.chapters.length)
+  const remaining = volume.chapters.length - limit
   return (
     <View style={styles.volumeBlock}>
       <View style={styles.volumeHead}>
@@ -275,7 +319,7 @@ const VolumeItem = React.memo(function VolumeItem({
 
       {open ? (
         <>
-          {volume.chapters.map((c, idx) => (
+          {volume.chapters.slice(0, limit).map((c, idx) => (
             <ChapterRow
               key={c.id}
               chapter={c}
@@ -293,6 +337,16 @@ const VolumeItem = React.memo(function VolumeItem({
             />
           ))}
           {volume.chapters.length === 0 ? <Text style={styles.dim}>本卷暂无章节，点击「+ 章」新建。</Text> : null}
+          {remaining > 0 ? (
+            <Pressable
+              onPress={onLoadMore}
+              style={styles.loadMoreBtn}
+              accessibilityRole="button"
+              accessibilityLabel={`加载更多章节 ${volume.title || '未命名卷'}`}
+            >
+              <Text style={styles.loadMoreText}>继续加载余下 {remaining} 章</Text>
+            </Pressable>
+          ) : null}
         </>
       ) : (
         <Pressable
@@ -309,7 +363,7 @@ const VolumeItem = React.memo(function VolumeItem({
   )
 })
 
-export function CatalogPanel({
+export const CatalogPanel = React.memo(function CatalogPanel({
   book,
   currentChapterId,
   onPickChapter,
@@ -329,62 +383,132 @@ export function CatalogPanel({
   // 当前展开「整理」操作区的章节（同时只开一个）
   const [opsChapterId, setOpsChapterId] = useState<string | null>(null)
 
-  // 章节字数：缓存按章 id + 正文引用校验；展开某卷时先渲染行，再在空闲分片里补齐字数，避免展开瞬间扫描长正文卡顿
-  const cacheRef = useRef<CountCache>(new Map())
-  const [counts, setCounts] = useState<Record<string, number>>({})
+  // 展开卷当前渲染窗口大小（按卷记录；换卷自动回到首屏行数）
+  const [visibleFor, setVisibleFor] = useState<{ volumeId: string | null; count: number }>({
+    volumeId: null,
+    count: INITIAL_ROWS,
+  })
+
+  // 章节字数：缓存按章 id + 正文内容校验；展开某卷时先渲染首屏行与已知字数，未命中的等抽屉滑入动画结束后
+  // 再分片统计（每片只占主线程 5ms，期间不触发 React 重渲染），全部算完一次性上屏，避免展开 / 收起掉帧
+  const [counts, setCounts] = useState<Record<string, number>>(() =>
+    cachedCounts(book, initialExpandedId(book, currentChapterId), INITIAL_ROWS)
+  )
+
+  const expandedVol = expandedId && book ? (book.volumes.find((v) => v.id === expandedId) ?? null) : null
+  const chapterTotal = expandedVol?.chapters.length ?? 0
+  const visibleCount = Math.min(chapterTotal, visibleFor.volumeId === expandedId ? visibleFor.count : INITIAL_ROWS)
+  const chapterTotalRef = useRef(0)
+  chapterTotalRef.current = chapterTotal
+  const visibleCountRef = useRef(0)
+  visibleCountRef.current = visibleCount
+  // 是否处于「抽屉打开后的第一批」：只有首批需要等滑入动画结束再统计，抽屉内换卷 / 滚动加载直接统计
+  const openingRef = useRef(true)
 
   useEffect(() => {
-    if (!expandedId || !book) {
-      setCounts({})
+    if (!expandedId || !expandedVol || !book) {
+      openingRef.current = false
+      setCounts((prev) => (Object.keys(prev).length ? {} : prev))
       return
     }
-    const vol = book.volumes.find((v) => v.id === expandedId)
-    if (!vol) {
-      setCounts({})
-      return
-    }
-    const cache = cacheRef.current
-    // 清理已删除章节的缓存，避免持有旧正文引用
-    if (cache.size) {
-      const valid = new Set<string>()
-      for (const v of book.volumes) for (const c of v.chapters) valid.add(c.id)
-      for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key)
-    }
+    const cache = COUNT_CACHE
+    // 清理已删除章节的缓存，避免长期持有旧正文引用
+    const valid = new Set<string>()
+    for (const v of book.volumes) for (const c of v.chapters) valid.add(c.id)
+    for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key)
 
-    let cancelled = false
+    const limit = Math.min(visibleCount, expandedVol.chapters.length)
     const known: Record<string, number> = {}
     const missing: Chapter[] = []
-    for (const c of vol.chapters) {
+    for (let i = 0; i < limit; i++) {
+      const c = expandedVol.chapters[i]
       const content = c.content ?? ''
       const hit = cache.get(c.id)
       if (hit && hit.content === content) known[c.id] = hit.count
       else missing.push(c)
     }
-    setCounts(known)
+    setCounts((prev) => {
+      const pk = Object.keys(prev)
+      const nk = Object.keys(known)
+      if (pk.length === nk.length && nk.every((k) => prev[k] === known[k])) return prev
+      return known
+    })
+    const delay = openingRef.current ? FIRST_STATS_DELAY : 0
+    openingRef.current = false
     if (!missing.length) return
 
+    let cancelled = false
     let i = 0
     let timer: ReturnType<typeof setTimeout> | null = null
-    const run = () => {
+    const pending: Record<string, number> = {}
+
+    const step = () => {
       if (cancelled) return
       const start = Date.now()
-      const batch: Record<string, number> = {}
-      while (i < missing.length && Date.now() - start < 6) {
+      while (i < missing.length && Date.now() - start < 5) {
         const c = missing[i++]
         const content = c.content ?? ''
         const count = countChineseWords(content)
         cache.set(c.id, { content, count })
-        batch[c.id] = count
+        pending[c.id] = count
       }
-      if (!cancelled && Object.keys(batch).length) setCounts((prev) => ({ ...prev, ...batch }))
-      if (i < missing.length) timer = setTimeout(run, 0)
+      if (i < missing.length) {
+        timer = setTimeout(step, 0)
+        return
+      }
+      if (!cancelled && Object.keys(pending).length) setCounts((prev) => ({ ...prev, ...pending }))
     }
-    timer = setTimeout(run, 0)
+    timer = setTimeout(
+      () => {
+        timer = null
+        if (!cancelled) step()
+      },
+      delay
+    )
     return () => {
       cancelled = true
       if (timer) clearTimeout(timer)
     }
-  }, [book, expandedId])
+  }, [book, expandedId, expandedVol, visibleCount])
+
+  // 滚动加载更多章节（追加一批行，不一次挂载整卷）
+  const loadMore = useCallback(() => {
+    if (!expandedId) return
+    const total = chapterTotalRef.current
+    if (visibleCountRef.current >= total) return
+    setVisibleFor((prev) => {
+      const cur = Math.min(total, prev.volumeId === expandedId ? prev.count : INITIAL_ROWS)
+      return { volumeId: expandedId, count: Math.min(total, cur + MORE_ROWS) }
+    })
+  }, [expandedId])
+
+  // 滚动容器指标：接近底部时提前追加下一批；内容不足以滚动时自动补齐，避免剩余章节不可达
+  const viewportHRef = useRef(0)
+  const contentHRef = useRef(0)
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent
+      if (contentSize.height - (contentOffset.y + layoutMeasurement.height) < LOAD_AHEAD_PX) loadMore()
+    },
+    [loadMore]
+  )
+  const fillIfNeeded = useCallback(() => {
+    if (contentHRef.current > 0 && viewportHRef.current > 0 && contentHRef.current - viewportHRef.current <= 40) loadMore()
+  }, [loadMore])
+  const handleLayout = useCallback(
+    (e: LayoutChangeEvent) => {
+      viewportHRef.current = e.nativeEvent.layout.height
+      fillIfNeeded()
+    },
+    [fillIfNeeded]
+  )
+  const handleContentSizeChange = useCallback(
+    (_w: number, h: number) => {
+      contentHRef.current = h
+      fillIfNeeded()
+    },
+    [fillIfNeeded]
+  )
 
   const blockLocked = useCallback((): boolean => {
     if (!locked) return false
@@ -476,6 +600,11 @@ export function CatalogPanel({
       setEditingVolumeId(null)
       setOpsChapterId(null)
       setExpandedId(volumeId)
+      // 新增的章节位于卷末：展开窗口到本卷全部章节，确保刚建的章节立刻可见可点
+      const next = useProject.getState()
+      const b = next.books.find((x) => x.id === next.currentBookId)
+      const vol = b?.volumes.find((v) => v.id === volumeId)
+      if (vol) setVisibleFor({ volumeId, count: vol.chapters.length })
     },
     [blockLocked]
   )
@@ -532,63 +661,78 @@ export function CatalogPanel({
   const emptyCounts = useMemo<Record<string, number>>(() => ({}), [])
 
   return (
-    <View>
-      <View style={styles.rowBetween}>
-        <Text style={styles.dim}>共 {volumeCount} 卷</Text>
-        <Btn label="+ 新建卷" small kind="primary" onPress={onAddVolume} />
-      </View>
-      <View style={styles.styleRow}>
-        <Text style={styles.dim}>新章编号</Text>
-        <View style={{ flex: 1, marginLeft: 8 }}>
-          <Segmented<ChapterNumberStyle>
-            options={[
-              { value: 'cn', label: '中文 第一章' },
-              { value: 'arabic', label: '阿拉伯 第1章' },
-            ]}
-            value={chapterNumberStyle}
-            onChange={(v) => useProject.getState().setChapterNumberStyle(v)}
-          />
+    <ScrollView
+      style={styles.scroll}
+      contentContainerStyle={styles.scrollContent}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode={Platform.OS === 'web' ? 'none' : 'on-drag'}
+      onScroll={handleScroll}
+      scrollEventThrottle={16}
+      onLayout={handleLayout}
+      onContentSizeChange={handleContentSizeChange}
+    >
+      <View>
+        <View style={styles.rowBetween}>
+          <Text style={styles.dim}>共 {volumeCount} 卷</Text>
+          <Btn label="+ 新建卷" small kind="primary" onPress={onAddVolume} />
         </View>
-      </View>
-      <Text style={styles.styleHint}>只影响之后新建的卷与章节，不改已有章节标题。每次只展开一卷。</Text>
-      {locked ? (
-        <View style={styles.lockedHint} accessibilityLabel="目录已锁定">
-          <Text style={styles.lockedHintText}>强制锁定中：完成后才能切换章节、增删或整理目录。</Text>
+        <View style={styles.styleRow}>
+          <Text style={styles.dim}>新章编号</Text>
+          <View style={{ flex: 1, marginLeft: 8 }}>
+            <Segmented<ChapterNumberStyle>
+              options={[
+                { value: 'cn', label: '中文 第一章' },
+                { value: 'arabic', label: '阿拉伯 第1章' },
+              ]}
+              value={chapterNumberStyle}
+              onChange={(v) => useProject.getState().setChapterNumberStyle(v)}
+            />
+          </View>
         </View>
-      ) : null}
+        <Text style={styles.styleHint}>只影响之后新建的卷与章节，不改已有章节标题。每次只展开一卷。</Text>
+        {locked ? (
+          <View style={styles.lockedHint} accessibilityLabel="目录已锁定">
+            <Text style={styles.lockedHintText}>强制锁定中：完成后才能切换章节、增删或整理目录。</Text>
+          </View>
+        ) : null}
 
-      {volumes.map((v) => {
-        const open = v.id === expandedId
-        return (
-          <VolumeItem
-            key={v.id}
-            volume={v}
-            open={open}
-            activeChapterId={currentChapterId}
-            showDelete={volumeCount > 1}
-            editing={editingVolumeId === v.id}
-            wordCounts={open ? counts : emptyCounts}
-            allVolumes={volumes}
-            opsChapterId={open ? opsChapterId : null}
-            onToggle={toggleVolume}
-            onStartRename={startRename}
-            onCommitRename={commitRename}
-            onAddChapter={onAddChapter}
-            onDeleteVolume={onDeleteVolume}
-            onPickChapter={handlePickChapter}
-            onToggleOps={toggleOps}
-            onMoveBy={moveBy}
-            onMoveToVolume={moveToVolume}
-            onDeleteChapter={onDeleteChapter}
-          />
-        )
-      })}
-      {!volumeCount ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
-    </View>
+        {volumes.map((v) => {
+          const open = v.id === expandedId
+          return (
+            <VolumeItem
+              key={v.id}
+              volume={v}
+              open={open}
+              activeChapterId={currentChapterId}
+              showDelete={volumeCount > 1}
+              editing={editingVolumeId === v.id}
+              wordCounts={open ? counts : emptyCounts}
+              allVolumes={volumes}
+              opsChapterId={open ? opsChapterId : null}
+              chapterLimit={open ? visibleCount : 0}
+              onToggle={toggleVolume}
+              onStartRename={startRename}
+              onCommitRename={commitRename}
+              onAddChapter={onAddChapter}
+              onDeleteVolume={onDeleteVolume}
+              onPickChapter={handlePickChapter}
+              onToggleOps={toggleOps}
+              onMoveBy={moveBy}
+              onMoveToVolume={moveToVolume}
+              onDeleteChapter={onDeleteChapter}
+              onLoadMore={loadMore}
+            />
+          )
+        })}
+        {!volumeCount ? <Text style={styles.dim}>还没有卷，点击「+ 新建卷」开始。</Text> : null}
+      </View>
+    </ScrollView>
   )
-}
+})
 
 const styles = StyleSheet.create({
+  scroll: { flex: 1 },
+  scrollContent: { padding: spacing.lg, paddingTop: spacing.sm, paddingBottom: spacing.lg, userSelect: 'none' },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
   dim: { fontSize: 12, color: colors.textDim },
   styleRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 4 },
@@ -654,6 +798,16 @@ const styles = StyleSheet.create({
   opsRow: { flexDirection: 'row', flexWrap: 'wrap' },
   opsBtn: { marginRight: 6, marginBottom: 6 },
   opsLabel: { fontSize: 11, color: colors.textDim, marginTop: 2, marginBottom: 6 },
+  loadMoreBtn: {
+    marginTop: 8,
+    paddingVertical: 8,
+    alignItems: 'center',
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderStyle: 'dashed',
+  },
+  loadMoreText: { fontSize: 12, color: colors.accent, fontWeight: '600' },
   lockedHint: {
     backgroundColor: '#fdf1e3',
     borderWidth: 1,

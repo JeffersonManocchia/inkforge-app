@@ -1,4 +1,4 @@
-/** 小说节点工作台：细纲、重要内容清单（完成度）、关联章节与本地关键词检测、关联设定、写作计时、大纲互转。 */
+/** 小说节点工作台：细纲、重要内容清单（完成度）、关联章节与本地关键词检测、AI 完成度核对、关联设定、写作计时、大纲互转。 */
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import {
@@ -8,11 +8,14 @@ import {
   linkKindLabel,
   nodeProgress,
   nodeStatus,
+  type KeyPointEvalResult,
   type KeyPointMatch,
   type StoryNode,
   type StoryNodeKeyPoint,
   type StoryNodeLinkKind,
 } from '../core'
+import { aiProviderPreset, isAiConfigured, useAi } from '../ai'
+import { runAiNodeEval } from '../nodeEvalRun'
 import { confirmAction } from '../confirm'
 import { formatClock } from '../pomodoro'
 import { formatWritingMs, useNodeTimer } from '../nodeTimer'
@@ -137,6 +140,17 @@ export function StoryNodesPanel({
   const [kwDrafts, setKwDrafts] = useState<Record<string, string>>({})
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
   const [detect, setDetect] = useState<{ nodeId: string; results: KeyPointMatch[] } | null>(null)
+  const [aiEval, setAiEval] = useState<{
+    nodeId: string
+    results: KeyPointEvalResult[]
+    batchCount: number
+    evaluatedAt: number
+  } | null>(null)
+  const [aiRunning, setAiRunning] = useState<{ nodeId: string; done: number; total: number } | null>(null)
+  const aiAbortRef = useRef<AbortController | null>(null)
+  const aiCancelSilentRef = useRef(false)
+  const aiConfig = useAi((s) => s.config)
+  const aiConfigured = isAiConfigured(aiConfig)
   const [notice, setNotice] = useState('')
   const [linkKind, setLinkKind] = useState<StoryNodeLinkKind>('foreshadow')
   const [linkName, setLinkName] = useState('')
@@ -150,6 +164,7 @@ export function StoryNodesPanel({
   useEffect(() => {
     return () => {
       if (noticeTimer.current) clearTimeout(noticeTimer.current)
+      aiAbortRef.current?.abort()
     }
   }, [])
 
@@ -160,6 +175,8 @@ export function StoryNodesPanel({
       const owner = useProject.getState().storyNodes.find((n) => n.id === t.nodeId)
       if (!owner || owner.bookId !== currentBookId) t.pause()
     }
+    cancelAiEval(true)
+    setAiEval(null)
     setSelectedId('')
     setDetailOpen(false)
     setDetect(null)
@@ -175,6 +192,7 @@ export function StoryNodesPanel({
       setSelectedId(target.id)
       setDetailOpen(true)
       setDetect(null)
+      setAiEval(null)
       setKwDrafts({})
     }
     onConsumedOpenNode?.()
@@ -199,6 +217,7 @@ export function StoryNodesPanel({
       return next
     })
     setDetect(null)
+    setAiEval(null)
   }
 
   function commitAllKw() {
@@ -210,6 +229,7 @@ export function StoryNodesPanel({
   }
 
   function openNode(id: string) {
+    cancelAiEval(true)
     setSelectedId(id)
     setDetailOpen(true)
     setNewKpText('')
@@ -219,10 +239,12 @@ export function StoryNodesPanel({
     setLinkName('')
     setLinkNote('')
     setDetect(null)
+    setAiEval(null)
   }
 
   function closeDetail() {
     commitAllKw()
+    cancelAiEval(true)
     setDetailOpen(false)
   }
 
@@ -241,6 +263,8 @@ export function StoryNodesPanel({
       () => {
         const t = useNodeTimer.getState()
         if (t.nodeId === n.id) t.stop()
+        if (aiRunning?.nodeId === n.id) cancelAiEval(true)
+        if (aiEval?.nodeId === n.id) setAiEval(null)
         removeStoryNode(n.id)
         setDetailOpen(false)
         setSelectedId('')
@@ -279,6 +303,7 @@ export function StoryNodesPanel({
     }
     updateStoryNode(current.id, { chapterIds: ordered })
     setDetect(null)
+    setAiEval(null)
   }
 
   const linkedChapters = useMemo(() => {
@@ -341,6 +366,80 @@ export function StoryNodesPanel({
   const detectResults =
     detect && current && detect.nodeId === current.id ? detect.results : []
   const matchedCount = detectResults.filter((r) => r.matched).length
+  const aiResultForCurrent = aiEval && current && aiEval.nodeId === current.id ? aiEval : null
+  const aiMatchedCount = aiResultForCurrent ? aiResultForCurrent.results.filter((r) => r.matched).length : 0
+  const aiBusyForCurrent = !!aiRunning && !!current && aiRunning.nodeId === current.id
+  const aiProviderLabel = aiConfig.providerId === 'custom' ? '自定义' : aiProviderPreset(aiConfig)?.short || aiConfig.providerId
+
+  function cancelAiEval(silent = false) {
+    aiCancelSilentRef.current = silent
+    const ac = aiAbortRef.current
+    if (ac) ac.abort()
+    else if (!silent) setAiRunning(null)
+  }
+
+  async function runAiEval() {
+    if (!current || aiRunning) return
+    if (!useAi.getState().loaded) await useAi.getState().load()
+    const cfg = useAi.getState().config
+    if (!isAiConfigured(cfg)) {
+      useAi.getState().openSheet()
+      say('请先填写并保存 AI 配置（Base URL / 模型 / API Key），再开始 AI 核对；也可从底部「设置」进入 AI 配置。')
+      return
+    }
+    if (!linkedChapters.length) {
+      say('请先在「关联章节」中勾选要核对的章节（可多选）。')
+      return
+    }
+    if (!current.keyPoints.length) {
+      say('请先添加重要内容（细纲要点）。')
+      return
+    }
+    const chapters = linkedChapters.filter((c) => c.content.trim())
+    if (!chapters.length) {
+      say('关联章节都还没有正文，无法核对。')
+      return
+    }
+    commitAllKw()
+    const node = current
+    const ac = new AbortController()
+    aiCancelSilentRef.current = false
+    aiAbortRef.current = ac
+    setAiEval(null)
+    setAiRunning({ nodeId: node.id, done: 1, total: 0 })
+    try {
+      const out = await runAiNodeEval(
+        node,
+        chapters.map((c) => ({ id: c.id, title: c.title, content: c.content, volumeTitle: c.volumeTitle })),
+        (batch, total) => {
+          setAiRunning({ nodeId: node.id, done: batch, total })
+        },
+        { signal: ac.signal, config: cfg }
+      )
+      const matched = out.results.filter((r) => r.matched).length
+      setAiEval({ nodeId: node.id, results: out.results, batchCount: out.batchCount, evaluatedAt: Date.now() })
+      say(`AI 核对完成：命中 ${matched}/${out.results.length} 项（共 ${out.batchCount} 批）；确认后点「采纳 AI 命中项」。`)
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        if (!aiCancelSilentRef.current) say('已取消 AI 核对')
+      } else {
+        say(e instanceof Error ? `AI 核对失败：${e.message}` : 'AI 核对失败')
+      }
+    } finally {
+      if (aiAbortRef.current === ac) aiAbortRef.current = null
+      aiCancelSilentRef.current = false
+      setAiRunning(null)
+    }
+  }
+
+  function adoptAiEval() {
+    if (!current || !aiResultForCurrent) return
+    const ids = aiResultForCurrent.results.filter((r) => r.matched).map((r) => r.keyPointId)
+    if (!ids.length) return
+    markKeyPointsDone(current.id, ids)
+    setAiEval(null)
+    say(`已勾选 ${ids.length} 项 AI 命中内容；未命中的可手动勾选，已勾选的也可随时取消。`)
+  }
 
   function runDetect() {
     if (!current) return
@@ -376,6 +475,7 @@ export function StoryNodesPanel({
     addKeyPoint(current.id, t)
     setNewKpText('')
     setDetect(null)
+    setAiEval(null)
   }
 
   function submitLink() {
@@ -615,6 +715,7 @@ export function StoryNodesPanel({
                       onChangeText={(t) => {
                         updateKeyPoint(current.id, kp.id, { text: t })
                         setDetect(null)
+                        setAiEval(null)
                       }}
                       onBlur={() => {
                         if (!kp.text.trim()) updateKeyPoint(current.id, kp.id, { text: '未命名内容' })
@@ -639,6 +740,7 @@ export function StoryNodesPanel({
                       confirmAction('删除重要内容', `删除「${kp.text || '未命名内容'}」？`, () => {
                         removeKeyPoint(current.id, kp.id)
                         setDetect(null)
+                        setAiEval(null)
                       }, { confirmLabel: '删除' })
                     }
                     hitSlop={6}
@@ -759,6 +861,87 @@ export function StoryNodesPanel({
               </View>
             ) : null}
 
+            {/* AI 完成度核对（BYOK） */}
+            <SectionTitle right={<Btn label="AI 设置" small onPress={() => useAi.getState().openSheet()} />}>
+              AI 完成度核对（BYOK）
+            </SectionTitle>
+            <View style={styles.aiBox} accessibilityLabel="AI 完成度核对">
+              <Text style={styles.aiStatus}>
+                {aiConfigured
+                  ? `已配置：${aiProviderLabel} · ${aiConfig.model}`
+                  : '尚未配置：点右上「AI 设置」或底部「设置」填写 Base URL / 模型 / API Key。'}
+              </Text>
+              <Text style={styles.aiHint}>
+                把关联章节按每批最多 6 章 / 约 6500 字分批交给 AI，逐项判断重要内容是否已写进正文；命中必须附正文原文摘录作为证据，否则按未见处理；仅作建议，采纳后才勾选。
+              </Text>
+              {aiBusyForCurrent ? (
+                <View style={styles.aiProgressRow}>
+                  <Text style={styles.aiProgress}>
+                    正在核对第 {Math.max(1, aiRunning?.done ?? 1)}/{Math.max(1, aiRunning?.total ?? 1)} 批…
+                  </Text>
+                  <Btn label="取消核对" small onPress={() => cancelAiEval(false)} />
+                </View>
+              ) : (
+                <View style={styles.aiActions}>
+                  <Btn
+                    label={aiResultForCurrent ? '重新 AI 核对' : 'AI 核对'}
+                    small
+                    kind="primary"
+                    disabled={!!aiRunning}
+                    onPress={runAiEval}
+                    style={{ marginRight: 8 }}
+                  />
+                  {aiResultForCurrent ? (
+                    <Btn
+                      label={`采纳 AI 命中项（${aiMatchedCount}）`}
+                      small
+                      disabled={!aiMatchedCount}
+                      onPress={adoptAiEval}
+                    />
+                  ) : null}
+                </View>
+              )}
+              {!linkedChapters.length || !current.keyPoints.length ? (
+                <Text style={styles.aiHint}>需先勾选至少一章有正文的关联章节，并添加重要内容。</Text>
+              ) : null}
+              {aiResultForCurrent ? (
+                <View style={styles.aiResultBox}>
+                  <Text style={styles.hint}>
+                    {`AI 核对：命中 ${aiMatchedCount}/${aiResultForCurrent.results.length} 项 · 共 ${aiResultForCurrent.batchCount} 批（仅作建议，采纳后才勾选）。`}
+                  </Text>
+                  {aiResultForCurrent.results.map((r) => {
+                    const kp = current.keyPoints.find((k) => k.id === r.keyPointId)
+                    if (!kp) return null
+                    return (
+                      <View key={r.keyPointId} style={styles.detectRow}>
+                        <Text style={[styles.detectState, { color: r.matched ? colors.success : colors.textDim }]}>
+                          {r.matched ? '命中' : '未见'}
+                        </Text>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.detectText}>
+                            {kp.text}
+                            {kp.done ? '（已勾选）' : ''}
+                          </Text>
+                          {r.matched ? <Text style={styles.aiEvidence}>证据：“{r.evidence}”</Text> : null}
+                          <Text style={styles.detectSub}>
+                            {r.matched
+                              ? `置信 ${Math.round(r.confidence * 100)}%`
+                              : r.invalidEvidence
+                                ? '证据无效已忽略'
+                                : ''}
+                            {r.reason
+                              ? `${r.matched || r.invalidEvidence ? ' · ' : ''}${r.reason}`
+                              : ''}
+                            {r.batchIndexes.length ? ` · 命中于第 ${r.batchIndexes.join('/')} 批` : ''}
+                          </Text>
+                        </View>
+                      </View>
+                    )
+                  })}
+                </View>
+              ) : null}
+            </View>
+
             {/* 关联设定 */}
             <SectionTitle>关联设定（伏笔 / 道具 / 人物 / 势力）</SectionTitle>
             {current.links.map((l) => (
@@ -823,6 +1006,7 @@ export function StoryNodesPanel({
           </>
         ) : null}
       </Sheet>
+
     </View>
   )
 }
@@ -1004,4 +1188,25 @@ const styles = StyleSheet.create({
   linkNote: { fontSize: 10, color: colors.textDim, marginTop: 1 },
   linkForm: { flexDirection: 'row', marginBottom: 6 },
   footerActions: { flexDirection: 'row', marginTop: 6, marginBottom: 10 },
+  aiBox: {
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    padding: 8,
+    marginTop: 6,
+    marginBottom: 8,
+  },
+  aiStatus: { fontSize: 12, fontWeight: '600', color: colors.text, marginBottom: 4 },
+  aiHint: { fontSize: 11, color: colors.textDim, lineHeight: 16, marginBottom: 4 },
+  aiActions: { flexDirection: 'row', alignItems: 'center', marginTop: 4, marginBottom: 2 },
+  aiProgressRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 },
+  aiProgress: { flex: 1, fontSize: 12, color: colors.accent, fontWeight: '600', marginRight: 8 },
+  aiResultBox: {
+    marginTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+    paddingTop: 6,
+  },
+  aiEvidence: { fontSize: 11, color: colors.text, lineHeight: 16, marginTop: 2 },
 })

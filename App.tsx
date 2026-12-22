@@ -7,6 +7,7 @@ import { useProject } from './src/store'
 import { usePomodoro } from './src/pomodoro'
 import { formatLockResult, useLock } from './src/lock'
 import { useNodeTimer } from './src/nodeTimer'
+import { useAi } from './src/ai'
 import { notice } from './src/confirm'
 import { colors, spacing } from './src/theme'
 import { WritingScreen } from './src/screens/WritingScreen'
@@ -14,8 +15,10 @@ import { OutlineScreen } from './src/screens/OutlineScreen'
 import { CharacterScreen } from './src/screens/CharacterScreen'
 import { NameScreen } from './src/screens/NameScreen'
 import { InspirationScreen } from './src/screens/InspirationScreen'
+import { SettingsScreen } from './src/screens/SettingsScreen'
+import { AiSheet } from './src/components/AiSheet'
 
-type TabKey = 'writing' | 'outline' | 'characters' | 'names' | 'inspiration'
+type TabKey = 'writing' | 'outline' | 'characters' | 'names' | 'inspiration' | 'settings'
 
 const TABS: Array<{ key: TabKey; label: string; icon: string }> = [
   { key: 'writing', label: '码字', icon: '✎' },
@@ -23,6 +26,7 @@ const TABS: Array<{ key: TabKey; label: string; icon: string }> = [
   { key: 'characters', label: '人物', icon: '◉' },
   { key: 'names', label: '取名', icon: '✦' },
   { key: 'inspiration', label: '灵感', icon: '❖' },
+  { key: 'settings', label: '设置', icon: '⚙' },
 ]
 
 function Root() {
@@ -36,6 +40,17 @@ function Root() {
   const lockActive = useLock((s) => s.active)
   const lockFinished = useLock((s) => s.finished)
   const nodeTimerStartedAt = useNodeTimer((s) => s.startedAt)
+  const aiSheetOpen = useAi((s) => s.sheetOpen)
+  // 全局 AI 弹层按需挂载：在 Web 端 Modal 按挂载顺序决定叠放次序，打开时才挂载才能保证盖在节点详情等已打开弹层之上
+  const [aiSheetMounted, setAiSheetMounted] = useState(false)
+  useEffect(() => {
+    if (aiSheetOpen) {
+      setAiSheetMounted(true)
+      return
+    }
+    const t = setTimeout(() => setAiSheetMounted(false), 280)
+    return () => clearTimeout(t)
+  }, [aiSheetOpen])
 
   // 小说节点写作计时挂在根部：切到「码字」或其它标签页时仍继续计时，每 30 秒自动累计
   useEffect(() => {
@@ -83,6 +98,7 @@ function Root() {
 
   useEffect(() => {
     void hydrate()
+    void useAi.getState().load()
   }, [hydrate])
 
   useEffect(() => {
@@ -113,7 +129,10 @@ function Root() {
         {tab === 'characters' ? <CharacterScreen /> : null}
         {tab === 'names' ? <NameScreen /> : null}
         {tab === 'inspiration' ? <InspirationScreen /> : null}
+        {tab === 'settings' ? <SettingsScreen /> : null}
       </View>
+      {/* 全局唯一的 AI 配置弹层：设置页与各 AI 功能入口共用（由 useAi.openSheet 打开） */}
+      {aiSheetMounted ? <AiSheet visible={aiSheetOpen} onClose={() => useAi.getState().closeSheet()} /> : null}
       {!keyboardUp ? (
         <View style={[styles.tabBar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
           {TABS.map((t) => {

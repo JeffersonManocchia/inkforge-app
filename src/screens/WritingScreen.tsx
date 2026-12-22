@@ -32,7 +32,11 @@ import { ChecksSheet } from '../components/ChecksSheet'
 import { FeeSheet } from '../components/FeeSheet'
 import { StatsSheet } from '../components/StatsSheet'
 import { LockBar, LockSheet } from '../components/LockSheet'
+import { PolishSheet } from '../components/PolishSheet'
+import { ContinueSheet } from '../components/ContinueSheet'
 import { useLock } from '../lock'
+import { isAiConfigured, useAi } from '../ai'
+import type { AiContinueTarget, AiPolishTarget } from '../aiWriting'
 import { buildProofItems, collectCharacterNames } from '../review'
 import { confirmAction, notice } from '../confirm'
 
@@ -83,6 +87,10 @@ export function WritingScreen() {
   const [feeOpen, setFeeOpen] = useState(false)
   const [statsOpen, setStatsOpen] = useState(false)
   const [lockOpen, setLockOpen] = useState(false)
+  const [polishOpen, setPolishOpen] = useState(false)
+  const [polishTarget, setPolishTarget] = useState<AiPolishTarget | null>(null)
+  const [continueOpen, setContinueOpen] = useState(false)
+  const [continueTarget, setContinueTarget] = useState<AiContinueTarget | null>(null)
   const lockActive = useLock((s) => s.active)
   const handlePickFromCatalog = useCallback(
     (id: string) => {
@@ -111,6 +119,8 @@ export function WritingScreen() {
   const baseBoxHRef = useRef(0)
   const scrollYRef = useRef(0)
   const selectionRef = useRef({ start: 0, end: 0 })
+  // 最近一次非折叠选区的时间：点击工具栏会让输入框失焦（Web 端会先于按钮触发 onBlur），短时间内的选区仍视为有效
+  const selectionAtRef = useRef(0)
   const pressStartRef = useRef({ x: 0, y: 0 })
   const pressOriginRef = useRef<{ x: number; y: number } | null>(null)
   const tapPendingRef = useRef<{ x: number; y: number } | null>(null)
@@ -225,6 +235,7 @@ export function WritingScreen() {
     }
     clearTargetSel()
     clearSelOverride()
+    clearSelScroll()
     setEditorContentH(0)
     scrollYRef.current = 0
     selectionRef.current = { start: 0, end: 0 }
@@ -301,6 +312,7 @@ export function WritingScreen() {
       if (focusTimer.current) clearTimeout(focusTimer.current)
       if (caretTimer.current) clearTimeout(caretTimer.current)
       if (selTimer.current) clearTimeout(selTimer.current)
+      clearSelScroll()
       selApplyTimers.current.forEach((t) => clearTimeout(t))
     },
     []
@@ -382,6 +394,7 @@ export function WritingScreen() {
     }
     clearTargetSel()
     clearSelOverride()
+    clearSelScroll()
     editingRef.current = false
     setEditing(false)
     editorInputRef.current?.blur()
@@ -391,6 +404,87 @@ export function WritingScreen() {
   function openStats() {
     if (editingRef.current) finishEdit()
     setStatsOpen(true)
+  }
+
+  /** AI 功能入口前置检查：未配置时弹出统一 AI 配置弹层（全局唯一实例）。 */
+  function ensureAiReady(): boolean {
+    if (isAiConfigured(useAi.getState().config)) return true
+    notice('AI 尚未配置', '请先填写并保存 AI 配置（Base URL / 模型 / API Key）后再使用 AI 功能；也可从底部「设置」进入。')
+    useAi.getState().openSheet()
+    return false
+  }
+
+  /** 续写参考信息：本章关联小说节点的细纲 / 重要内容摘要 + 人物名单（仅作方向与称呼参考）。 */
+  function buildContinueHints(chapterId: string): { nodeHint: string; characterHint: string } {
+    const st = useProject.getState()
+    const nodes = st.storyNodes.filter((n) => (n.chapterIds ?? []).includes(chapterId)).slice(0, 3)
+    const nodeLines = nodes.map((n) => {
+      const parts = [`节点「${n.title}」`]
+      const summary = (n.summary ?? '').trim()
+      if (summary) parts.push(`细纲：${summary.slice(0, 260)}`)
+      const kps = (n.keyPoints ?? []).map((k) => k.text.trim()).filter(Boolean).slice(0, 8)
+      if (kps.length) parts.push(`重要内容：${kps.join('、')}`)
+      return parts.join('；')
+    })
+    const nodeHint = nodeLines.join('\n').slice(0, 800)
+    const characterHint = st.characters
+      .filter((c) => c.bookId === st.currentBookId)
+      .slice(0, 12)
+      .map((c) => `${c.name}${c.role ? `（${c.role}）` : ''}`)
+      .join('、')
+      .slice(0, 400)
+    return { nodeHint, characterHint }
+  }
+
+  function openPolish() {
+    const c = chapter
+    if (!c) return
+    const content = c.content ?? ''
+    if (!content.trim()) {
+      notice('无法润色', '当前章节还没有正文。')
+      return
+    }
+    if (!ensureAiReady()) return
+    // 仅编辑态下存在可见选区（若刚因点击工具栏失焦，短时间内仍按选区润色，弹层内可切换为整章）
+    const sel = selectionRef.current
+    const canSel =
+      sel.end > sel.start && sel.end <= content.length && (editingRef.current || Date.now() - selectionAtRef.current < 3000)
+    const selection = canSel ? { start: sel.start, end: sel.end, text: content.slice(sel.start, sel.end) } : null
+    if (editingRef.current) finishEdit()
+    setPolishTarget({
+      chapterId: c.id,
+      chapterTitle: c.title,
+      content,
+      mode: selection ? 'selection' : 'chapter',
+      selection,
+    })
+    setPolishOpen(true)
+  }
+
+  function openContinue() {
+    const c = chapter
+    if (!c) return
+    const content = c.content ?? ''
+    if (!content.trim()) {
+      notice('无法续写', '当前章节还没有正文。请先写一小段，再让 AI 接着续写。')
+      return
+    }
+    if (!ensureAiReady()) return
+    const st = useProject.getState()
+    const b = st.books.find((x) => x.id === st.currentBookId)
+    const vol = b?.volumes.find((v) => v.chapters.some((x) => x.id === c.id))
+    const { nodeHint, characterHint } = buildContinueHints(c.id)
+    if (editingRef.current) finishEdit()
+    setContinueTarget({
+      chapterId: c.id,
+      chapterTitle: c.title,
+      bookTitle: b?.title ?? '',
+      volumeTitle: vol?.title ?? '',
+      original: content,
+      nodeHint,
+      characterHint,
+    })
+    setContinueOpen(true)
   }
 
   // 按点击位置推算字符下标：逐字模拟换行与折行（真实处理短段落换行，避免按「每行固定字数 × 行号」估算时段落越多偏差越大、落到文末）
@@ -495,14 +589,17 @@ export function WritingScreen() {
     return spacing.md + y
   }
 
-  // 让光标所在行保持可见：靠下时滚到距视口底部约两行处，靠上时滚到顶部留一点边距
-  function ensureCaretVisible(animated = true) {
+  // 让光标 / 选区端点所在行保持可见：靠下时滚到距视口底部约两行处，靠上时滚到顶部留一点边距
+  function ensureCaretVisible(animated = true, index?: number) {
     if (!editingRef.current) return
     // 只用键盘上方真正可见的高度：覆盖式键盘遮住的底部不算可视区，避免刚滚完就又被键盘挡住
     const viewH = editorViewport.h - kbOverlap
     if (viewH <= 0) return
     const content = chapter?.content ?? ''
-    const caretY = estimateCaretTop(content, selectionRef.current.start)
+    const sel = selectionRef.current
+    // 未指定时：有选区取选区末端，无选区取光标位置
+    const pos = index ?? (sel.end > sel.start ? sel.end : sel.start)
+    const caretY = estimateCaretTop(content, pos)
     const lineH = Math.max(14, lineHeight)
     const topPad = lineH
     const bottomPad = lineH * 2.2
@@ -526,6 +623,42 @@ export function WritingScreen() {
       caretTimer.current = null
       ensureCaretRef.current(animated)
     }, delay)
+  }
+
+  // 选区拖动时的滚动节流：拖动手柄会连续触发选区变化，不能每次重置防抖（否则拖动过程中一直不滚），
+  // 改为最多每 48ms 滚一次，始终使用最新的端点位置，不让文字被键盘边缘挡住
+  const selScrollRef = useRef<{ timer: ReturnType<typeof setTimeout> | null; index: number; at: number }>({
+    timer: null,
+    index: 0,
+    at: 0,
+  })
+  function clearSelScroll() {
+    if (selScrollRef.current.timer) {
+      clearTimeout(selScrollRef.current.timer)
+      selScrollRef.current.timer = null
+    }
+  }
+  function scheduleSelectionScroll(index: number) {
+    const st = selScrollRef.current
+    st.index = index
+    if (st.timer) return
+    const wait = Math.max(0, 48 - (Date.now() - st.at))
+    st.timer = setTimeout(() => {
+      st.timer = null
+      st.at = Date.now()
+      ensureCaretRef.current(false, st.index)
+    }, wait)
+  }
+
+  /** 选区变化时判断用户正在拖动哪一端：拖动末端手柄取 end，拖动起点手柄取 start；无选区取光标。 */
+  function pickMovedEndpoint(sel: { start: number; end: number }, prev: { start: number; end: number }): number {
+    if (sel.start === sel.end) return sel.start
+    const startMoved = sel.start !== prev.start
+    const endMoved = sel.end !== prev.end
+    if (endMoved && !startMoved) return sel.end
+    if (startMoved && !endMoved) return sel.start
+    // 两端同时变化（新建选区 / 全选等）：优先保证后端点（通常为选区终点）可见
+    return sel.end
   }
 
   function onEditorFocus() {
@@ -676,13 +809,20 @@ export function WritingScreen() {
         <Text style={styles.chapterWords}>{chapterWords} 字</Text>
       </View>
 
-      <View>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={styles.toolbar}>
+      {/* 工具区固定两行：第一行 AI 润色 / AI 续写（放在最上方，远离正文选区与系统选择菜单，避免被复制 / 粘贴浮条遮挡）；
+          第二行排版预设与一键排版 */}
+      <View style={styles.toolbar}>
+        <View style={styles.toolbarRow}>
+          <Btn label="AI 润色" small onPress={openPolish} style={styles.toolbarBtn} accessibilityLabel="AI 润色" />
+          <Btn label="AI 续写" small onPress={openContinue} style={styles.toolbarBtn} accessibilityLabel="AI 续写" />
+          <Text style={styles.toolbarHint}>支持整章 / 选区润色与末尾续写</Text>
+        </View>
+        <View style={styles.toolbarRow}>
           {presets.map((p) => (
             <Chip key={p.id} label={p.name} active={p.id === presetId} onPress={() => setPresetId(p.id)} />
           ))}
-          <Btn label="一键排版" small kind="primary" onPress={() => formatCurrent()} style={{ marginLeft: 2 }} />
-        </ScrollView>
+          <Btn label="一键排版" small kind="primary" onPress={() => formatCurrent()} style={styles.toolbarBtn} />
+        </View>
       </View>
 
       <LockBar chapterWords={chapterWords} onOpen={() => setLockOpen(true)} />
@@ -737,9 +877,14 @@ export function WritingScreen() {
                 const cur = selOverrideRef.current
                 // 受控 selection 生效前的旧事件忽略，避免覆盖刚估算的落点
                 if (cur && (sel.start !== cur.start || sel.end !== cur.end)) return
+                const prev = selectionRef.current
                 selectionRef.current = sel
+                if (sel.start !== sel.end) selectionAtRef.current = Date.now()
                 if (cur) clearSelOverride()
-                if (editingRef.current && kbHeightRef.current > 0) scheduleEnsureCaret(true, 30)
+                // 光标移动 / 选区手柄拖动：把变化的那一端滚到键盘上方，长段落末尾被键盘遮住时文字会随拖动上移
+                if (editingRef.current) {
+                  scheduleSelectionScroll(pickMovedEndpoint(sel, prev))
+                }
               }}
               onBlur={onEditorBlur}
               onFocus={onEditorFocus}
@@ -819,6 +964,10 @@ export function WritingScreen() {
       <StatsSheet visible={statsOpen} onClose={() => setStatsOpen(false)} />
 
       <LockSheet visible={lockOpen} onClose={() => setLockOpen(false)} />
+
+      <PolishSheet visible={polishOpen} target={polishTarget} onClose={() => setPolishOpen(false)} />
+
+      <ContinueSheet visible={continueOpen} target={continueTarget} onClose={() => setContinueOpen(false)} />
 
       {/* 时光机（本章历史版本） */}
       <Sheet visible={historyOpen} title="时光机（本章）" onClose={() => setHistoryOpen(false)}>
@@ -928,7 +1077,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 0,
   },
   chapterWords: { fontSize: 12, color: colors.textDim },
-  toolbar: { paddingHorizontal: spacing.lg, paddingVertical: 4, alignItems: 'center' },
+  toolbar: { paddingHorizontal: spacing.lg, paddingTop: 2, paddingBottom: 2 },
+  toolbarRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
+  toolbarBtn: { marginLeft: 2, marginRight: 2, marginBottom: 6 },
+  toolbarHint: { flex: 1, fontSize: 10.5, color: colors.textDim, marginBottom: 6 },
   editorBox: { flex: 1, minHeight: 0, marginHorizontal: spacing.md, marginTop: 6 },
   editorScroll: {
     flex: 1,
