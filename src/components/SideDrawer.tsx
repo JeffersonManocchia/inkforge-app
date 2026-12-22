@@ -1,4 +1,4 @@
-/** 右侧滑出抽屉（目录等）：从右侧滑入，向左拖拽 / 点遮罩 / 系统返回键关闭。 */
+/** 右侧滑出抽屉（目录等）：挂载后从右侧滑入（遮罩同步淡入），关闭时先滑出再卸载；支持向左拖拽 / 点遮罩 / 系统返回键关闭。 */
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Animated,
@@ -17,6 +17,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { colors, radius, spacing } from '../theme'
 
 type DrawerPanHandlers = ReturnType<typeof PanResponder.create>['panHandlers']
+
+// 真机上用原生驱动跑 transform / opacity（挂在 UI 线程，不被目录内容挂载与 JS 线程拖慢）；Web 端只支持 JS 驱动
+const USE_NATIVE_DRIVER = Platform.OS !== 'web'
+const OPEN_DURATION = 280
+const CLOSE_DURATION = 220
+const SNAP_BACK_DURATION = 180
 
 // 单独 memo：Animated 每帧更新时避免重复渲染内部 View，否则 Web 端响应者系统会重新注册节点并中断正在进行的手势
 const DrawerBody = React.memo(function DrawerBody({
@@ -66,39 +72,107 @@ export function SideDrawer({
   const drawerWRef = useRef(drawerW)
   drawerWRef.current = drawerW
 
+  // Modal 的 visible 由内部 mounted 接管：关闭时先播完滑出动画再卸载，避免父级 visible=false 让内容瞬间消失（无关闭过渡）
   const [mounted, setMounted] = useState(visible)
   const tx = useRef(new Animated.Value(drawerW)).current
+  const mask = useRef(new Animated.Value(0)).current
+  // 动画代次：每次重新打开 / 开始拖拽都作废上一轮动画回调，防止「关闭动画的卸载回调」误杀刚重新打开的抽屉
+  const tokenRef = useRef(0)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
+  // 打开：先把 Modal 挂载到屏幕外（面板在右边界外、遮罩透明），下一帧再启动滑入动画
   useEffect(() => {
-    if (visible) {
-      setMounted(true)
-      tx.stopAnimation()
-      tx.setValue(drawerWRef.current)
-      Animated.timing(tx, {
-        toValue: 0,
-        duration: 220,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: false,
-      }).start()
-      return
+    if (!visible) return
+    tokenRef.current += 1
+    tx.stopAnimation()
+    mask.stopAnimation()
+    tx.setValue(drawerWRef.current)
+    mask.setValue(0)
+    setMounted(true)
+  }, [visible, tx, mask])
+
+  // 首帧挂载完成后（双 rAF 保证起始位置已经上屏、内容挂载不再阻塞动画）再播放滑入
+  useEffect(() => {
+    if (!visible || !mounted) return
+    const token = ++tokenRef.current
+    let raf1 = 0
+    let raf2 = 0
+    raf1 = requestAnimationFrame(() => {
+      raf1 = 0
+      raf2 = requestAnimationFrame(() => {
+        raf2 = 0
+        if (token !== tokenRef.current) return
+        Animated.parallel([
+          Animated.timing(tx, {
+            toValue: 0,
+            duration: OPEN_DURATION,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: USE_NATIVE_DRIVER,
+          }),
+          Animated.timing(mask, {
+            toValue: 1,
+            duration: OPEN_DURATION,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver: USE_NATIVE_DRIVER,
+          }),
+        ]).start()
+      })
+    })
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1)
+      if (raf2) cancelAnimationFrame(raf2)
     }
-    // visible 变为 false：若仍挂载，播放滑出动画后卸载
+  }, [visible, mounted, tx, mask])
+
+  // 关闭：保持挂载播放滑出 + 遮罩淡出，结束后再卸载
+  useEffect(() => {
+    if (visible || !mounted) return
+    const token = ++tokenRef.current
     tx.stopAnimation((val) => {
+      if (token !== tokenRef.current) return
+      // 还在屏幕外（打开动画尚未开始 / 刚开始）直接收起，不播空动画
       if (val >= drawerWRef.current - 1) {
+        mask.setValue(0)
         setMounted(false)
         return
       }
-      Animated.timing(tx, {
-        toValue: drawerWRef.current,
-        duration: 170,
-        easing: Easing.in(Easing.cubic),
-        useNativeDriver: false,
-      }).start(() => setMounted(false))
+      Animated.parallel([
+        Animated.timing(tx, {
+          toValue: drawerWRef.current,
+          duration: CLOSE_DURATION,
+          easing: Easing.in(Easing.cubic),
+          useNativeDriver: USE_NATIVE_DRIVER,
+        }),
+        Animated.timing(mask, {
+          toValue: 0,
+          duration: CLOSE_DURATION,
+          easing: Easing.in(Easing.quad),
+          useNativeDriver: USE_NATIVE_DRIVER,
+        }),
+      ]).start(({ finished }) => {
+        if (finished && token === tokenRef.current) setMounted(false)
+      })
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible])
+  }, [visible, mounted, tx, mask])
+
+  // 未关闭回弹：从拖拽位置滑回全开
+  const snapBack = () => {
+    Animated.parallel([
+      Animated.timing(tx, {
+        toValue: 0,
+        duration: SNAP_BACK_DURATION,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: USE_NATIVE_DRIVER,
+      }),
+      Animated.timing(mask, {
+        toValue: 1,
+        duration: SNAP_BACK_DURATION,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: USE_NATIVE_DRIVER,
+      }),
+    ]).start()
+  }
 
   // 向左拖拽抽屉关闭；只认横向左滑，纵向滚动交给内部 ScrollView
   const panRef = useRef(
@@ -109,31 +183,27 @@ export function SideDrawer({
       onMoveShouldSetPanResponder: (_, g) =>
         g.dx < -8 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
       onPanResponderGrant: () => {
+        tokenRef.current += 1
         tx.stopAnimation()
+        mask.stopAnimation()
       },
       onPanResponderMove: (_, g) => {
-        // 抽屉打开时位于 translateX=0，向左拖 dx 为负，面板随手指左移
-        tx.setValue(Math.min(0, Math.max(-drawerWRef.current, g.dx)))
+        // 抽屉打开时位于 translateX=0，向左拖 dx 为负，面板随手指左移；遮罩透明度同步降低
+        const w = drawerWRef.current
+        const dx = Math.min(0, Math.max(-w, g.dx))
+        tx.setValue(dx)
+        mask.setValue(Math.max(0, 1 + dx / w))
       },
       onPanResponderRelease: (_, g) => {
-        if (g.dx < -drawerWRef.current * 0.28 || g.vx < -0.35) {
+        const w = drawerWRef.current
+        if (g.dx < -w * 0.28 || g.vx < -0.35) {
           onCloseRef.current()
         } else {
-          Animated.timing(tx, {
-            toValue: 0,
-            duration: 160,
-            easing: Easing.out(Easing.cubic),
-            useNativeDriver: false,
-          }).start()
+          snapBack()
         }
       },
       onPanResponderTerminate: () => {
-        Animated.timing(tx, {
-          toValue: 0,
-          duration: 160,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: false,
-        }).start()
+        snapBack()
       },
     })
   ).current
@@ -143,9 +213,11 @@ export function SideDrawer({
   if (!mounted) return null
 
   return (
-    <Modal visible transparent animationType="none" onRequestClose={() => onCloseRef.current()} statusBarTranslucent>
+    <Modal visible={mounted} transparent animationType="none" onRequestClose={() => onCloseRef.current()} statusBarTranslucent>
       <View style={styles.root}>
-        <Pressable style={styles.mask} onPress={() => onCloseRef.current()} accessibilityLabel="关闭目录" />
+        <Pressable style={StyleSheet.absoluteFill} onPress={() => onCloseRef.current()} accessibilityLabel="关闭目录">
+          <Animated.View style={[styles.mask, { opacity: mask }]} pointerEvents="none" />
+        </Pressable>
         <Animated.View
           style={[
             styles.panel,
