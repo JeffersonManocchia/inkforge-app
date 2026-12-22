@@ -22,7 +22,6 @@ import { formatWritingMs, useNodeTimer } from '../nodeTimer'
 import { selectCurrentBook, useProject } from '../store'
 import { colors, radius, spacing } from '../theme'
 import { Btn, Chip, EmptyHint, Field, SectionTitle, Segmented } from '../ui'
-import { AiSheet } from './AiSheet'
 import { Sheet } from './Sheet'
 
 type StatusFilter = 'all' | 'todo' | 'doing' | 'done'
@@ -141,7 +140,6 @@ export function StoryNodesPanel({
   const [kwDrafts, setKwDrafts] = useState<Record<string, string>>({})
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
   const [detect, setDetect] = useState<{ nodeId: string; results: KeyPointMatch[] } | null>(null)
-  const [aiOpen, setAiOpen] = useState(false)
   const [aiEval, setAiEval] = useState<{
     nodeId: string
     results: KeyPointEvalResult[]
@@ -385,8 +383,8 @@ export function StoryNodesPanel({
     if (!useAi.getState().loaded) await useAi.getState().load()
     const cfg = useAi.getState().config
     if (!isAiConfigured(cfg)) {
-      setAiOpen(true)
-      say('请先填写并保存 AI 设置（Base URL / 模型 / API Key），再开始 AI 核对。')
+      useAi.getState().openSheet()
+      say('请先填写并保存 AI 配置（Base URL / 模型 / API Key），再开始 AI 核对；也可从底部「设置」进入 AI 配置。')
       return
     }
     if (!linkedChapters.length) {
@@ -864,14 +862,14 @@ export function StoryNodesPanel({
             ) : null}
 
             {/* AI 完成度核对（BYOK） */}
-            <SectionTitle right={<Btn label="AI 设置" small onPress={() => setAiOpen(true)} />}>
+            <SectionTitle right={<Btn label="AI 设置" small onPress={() => useAi.getState().openSheet()} />}>
               AI 完成度核对（BYOK）
             </SectionTitle>
             <View style={styles.aiBox} accessibilityLabel="AI 完成度核对">
               <Text style={styles.aiStatus}>
                 {aiConfigured
                   ? `已配置：${aiProviderLabel} · ${aiConfig.model}`
-                  : '尚未配置：点右上「AI 设置」填写 Base URL / 模型 / API Key。'}
+                  : '尚未配置：点右上「AI 设置」或底部「设置」填写 Base URL / 模型 / API Key。'}
               </Text>
               <Text style={styles.aiHint}>
                 把关联章节按每批最多 6 章 / 约 6500 字分批交给 AI，逐项判断重要内容是否已写进正文；命中必须附正文原文摘录作为证据，否则按未见处理；仅作建议，采纳后才勾选。
@@ -1009,11 +1007,6 @@ export function StoryNodesPanel({
         ) : null}
       </Sheet>
 
-      <AiSheet
-        visible={aiOpen}
-        onClose={() => setAiOpen(false)}
-        onSaved={() => say(`已保存 AI 设置（${useAi.getState().config.model}），可开始 AI 核对。`)}
-      />
     </View>
   )
 }

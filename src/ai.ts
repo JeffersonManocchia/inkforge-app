@@ -64,6 +64,10 @@ export function isAiConfigured(cfg: AiConfig | null | undefined): boolean {
 interface AiStoreState {
   loaded: boolean
   config: AiConfig
+  /** 全局 AI 配置弹层是否打开：设置页与各处 AI 入口统一复用同一个弹层实例 */
+  sheetOpen: boolean
+  openSheet: () => void
+  closeSheet: () => void
   load: () => Promise<void>
   save: (cfg: AiConfig) => Promise<void>
 }
@@ -71,6 +75,15 @@ interface AiStoreState {
 export const useAi = create<AiStoreState>((set) => ({
   loaded: false,
   config: defaultAiConfig(),
+  sheetOpen: false,
+
+  openSheet() {
+    set({ sheetOpen: true })
+  },
+
+  closeSheet() {
+    set({ sheetOpen: false })
+  },
 
   async load() {
     try {
@@ -156,7 +169,13 @@ function authHeaders(apiKey: string): Record<string, string> {
 /** 发送一轮非流式对话请求，返回助手文本（请求失败抛出中文可读错误）。 */
 export async function aiChat(
   messages: ChatMessage[],
-  opts: { config?: AiConfig; signal?: AbortSignal; timeoutMs?: number } = {}
+  opts: {
+    config?: AiConfig
+    signal?: AbortSignal
+    timeoutMs?: number
+    temperature?: number
+    maxTokens?: number
+  } = {}
 ): Promise<{ content: string; model: string; finishReason: string }> {
   const cfg = opts.config ?? useAi.getState().config
   const endpoint = chatEndpointFor(cfg.baseUrl)
@@ -165,6 +184,8 @@ export async function aiChat(
   if (!model) throw new Error('未填写模型 ID')
 
   const body: Record<string, unknown> = { model, messages, stream: false }
+  if (typeof opts.temperature === 'number' && Number.isFinite(opts.temperature)) body.temperature = opts.temperature
+  if (typeof opts.maxTokens === 'number' && Number.isFinite(opts.maxTokens)) body.max_tokens = Math.round(opts.maxTokens)
   if (shouldDisableThinking(cfg.providerId, model)) body.thinking = { type: 'disabled' }
 
   const { res, json, text } = await fetchJsonWithTimeout(

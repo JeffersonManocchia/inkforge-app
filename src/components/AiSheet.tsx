@@ -13,11 +13,9 @@ import { Sheet } from './Sheet'
 export function AiSheet({
   visible,
   onClose,
-  onSaved,
 }: {
   visible: boolean
   onClose: () => void
-  onSaved?: () => void
 }) {
   const [providerId, setProviderId] = useState('deepseek')
   const [baseUrl, setBaseUrl] = useState('')
@@ -117,7 +115,6 @@ export function AiSheet({
     setBusy('save')
     try {
       await useAi.getState().save(cfg)
-      onSaved?.()
       onClose()
     } catch (e) {
       setNotice(e instanceof Error ? `保存失败：${e.message}` : '保存失败')
@@ -218,7 +215,7 @@ export function AiSheet({
         />
       </View>
       <Text style={styles.tip}>
-        配置会用于「小说节点 → AI 完成度核对」；每次核对按每批最多 6 章 / 约 6500 字分批请求，费用由对应服务商按实际用量计算。
+        保存后可用于「小说节点 → AI 完成度核对」与码字页「AI 润色 / AI 续写」等 AI 功能；调用费用由对应服务商按实际用量计算。
       </Text>
     </Sheet>
   )
