@@ -1,8 +1,9 @@
-/** 人物页：人物卡片（含角色重要性）+ 关系图（节点拖拽、空白拖动平移、缩放、自动排布）与关系管理。 */
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+/** 人物页：人物卡片（含角色重要性）+ 关系图（连线模式、节点拖拽、空白拖动平移、按钮 / 双指捏合缩放、自动排布）与关系管理。 */
+import React, { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
 import {
   Alert,
   PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -76,6 +77,10 @@ export function CharacterScreen() {
   const [view, setView] = useState({ k: 1, tx: 0, ty: 0 })
   // 拖拽中的节点临时位置（松手时再写回 store，避免每帧落盘）
   const [dragPos, setDragPos] = useState<{ id: string; x: number; y: number } | null>(null)
+  // 关系图交互模式：移动节点 / 连线模式（从一个节点拖到另一个节点创建关系）
+  const [interact, setInteract] = useState<'move' | 'connect'>('move')
+  // 连线中的临时线：起点人物 + 当前指针世界坐标
+  const [link, setLink] = useState<{ from: string; x: number; y: number } | null>(null)
 
   const { width } = useWindowDimensions()
   const graphW = Math.max(280, width - spacing.md * 2)
@@ -89,6 +94,10 @@ export function CharacterScreen() {
     dragPosRef.current = null
     dragRef.current = null
     panRef.current = null
+    pinchRef.current = null
+    linkRef.current = null
+    setLink(null)
+    setInteract('move')
     setView({ k: 1, tx: 0, ty: 0 })
   }, [currentBookId])
 
@@ -138,8 +147,135 @@ export function CharacterScreen() {
   )
   const updateCharRef = useRef(updateCharacter)
   updateCharRef.current = updateCharacter
+  const addRelationRef = useRef(addRelation)
+  addRelationRef.current = addRelation
+  const interactRef = useRef(interact)
+  interactRef.current = interact
+  const relKindRef = useRef(relKind)
+  relKindRef.current = relKind
+  const relLabelRef = useRef(relLabel)
+  relLabelRef.current = relLabel
+  const linkRef = useRef<{ from: string; x: number; y: number } | null>(null)
+  /** 双指捏合起始状态：起始两指距离、起始缩放与锚点世界坐标。 */
+  const pinchRef = useRef<{ d0: number; k0: number; anchorX: number; anchorY: number } | null>(null)
+  /** 舞台左上角的页面坐标：用 touch 的 pageX/pageY 换算舞台内坐标。 */
+  const stageOriginRef = useRef({ x: 0, y: 0 })
+  const stageRef = useRef<ComponentRef<typeof View>>(null)
 
-  function finishGesture() {
+  // Web 端：舞台内手势（拖节点 / 平移 / 捏合）必须阻止浏览器默认的页面滚动与页面级捏合缩放，
+  // 否则浏览器会同时缩放 visual viewport，导致后续点击命中错位。原生端无此问题。
+  useEffect(() => {
+    if (Platform.OS !== 'web') return
+    const el = stageRef.current as unknown as HTMLElement | null
+    if (!el || typeof el.addEventListener !== 'function') return
+    const blockDefault = (e: Event) => {
+      if (e.cancelable) e.preventDefault()
+    }
+    el.addEventListener('touchmove', blockDefault, { passive: false })
+    return () => el.removeEventListener('touchmove', blockDefault)
+  }, [mode])
+
+  interface TouchLike {
+    pageX?: number
+    pageY?: number
+    locationX?: number
+    locationY?: number
+  }
+  interface NativeTouchEventLike extends TouchLike {
+    touches?: unknown
+  }
+
+  function stageTouches(evt: { nativeEvent?: unknown }): TouchLike[] {
+    const ne = evt.nativeEvent as NativeTouchEventLike | undefined
+    const ts = ne?.touches
+    if (!ts) return []
+    if (Array.isArray(ts)) return ts as TouchLike[]
+    if (typeof (ts as ArrayLike<TouchLike>).length === 'number') return Array.from(ts as ArrayLike<TouchLike>)
+    return []
+  }
+
+  function recordOrigin(ne: TouchLike): void {
+    if (
+      typeof ne.pageX === 'number' &&
+      typeof ne.pageY === 'number' &&
+      typeof ne.locationX === 'number' &&
+      typeof ne.locationY === 'number'
+    ) {
+      stageOriginRef.current = { x: ne.pageX - ne.locationX, y: ne.pageY - ne.locationY }
+    }
+  }
+
+  function stagePointOf(ne: TouchLike): { x: number; y: number } {
+    if (typeof ne.pageX === 'number' && typeof ne.pageY === 'number') {
+      return { x: ne.pageX - stageOriginRef.current.x, y: ne.pageY - stageOriginRef.current.y }
+    }
+    return { x: ne.locationX ?? 0, y: ne.locationY ?? 0 }
+  }
+
+  function beginPinch(a: { x: number; y: number }, b: { x: number; y: number }): void {
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+    const d0 = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y))
+    const anchor = toWorld(mid.x, mid.y, geomRef.current, viewRef.current)
+    pinchRef.current = { d0, k0: viewRef.current.k, anchorX: anchor.x, anchorY: anchor.y }
+    dragRef.current = null
+    panRef.current = null
+    dragPosRef.current = null
+    setDragPos(null)
+    linkRef.current = null
+    setLink(null)
+  }
+
+  function applyPinch(a: { x: number; y: number }, b: { x: number; y: number }): void {
+    const p = pinchRef.current
+    if (!p) return
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+    const dist = Math.hypot(b.x - a.x, b.y - a.y)
+    const g = geomRef.current
+    const bs = g.baseScale || 1
+    const nk = Math.min(2.4, Math.max(0.4, +(p.k0 * (dist / p.d0)).toFixed(3)))
+    const rootX = (mid.x - g.offX) / bs
+    const rootY = (mid.y - g.offY) / bs
+    // 变换为 translate(500+tx, 340+ty) scale(k) translate(-500,-340)：root = 500+tx + k*(world-500)
+    const next = {
+      k: nk,
+      tx: rootX - 500 - nk * (p.anchorX - 500),
+      ty: rootY - 340 - nk * (p.anchorY - 340),
+    }
+    viewRef.current = next
+    setView(next)
+  }
+
+  function finishGesture(evt?: { nativeEvent?: unknown }) {
+    if (pinchRef.current) {
+      const remaining = evt ? stageTouches(evt) : []
+      if (remaining.length >= 2) return
+      pinchRef.current = null
+    }
+    const lk = linkRef.current
+    if (lk) {
+      const ne = evt?.nativeEvent as TouchLike | undefined
+      const p =
+        ne && (typeof ne.pageX === 'number' || typeof ne.locationX === 'number')
+          ? stagePointOf(ne)
+          : { x: lk.x, y: lk.y }
+      const w = toWorld(p.x, p.y, geomRef.current, viewRef.current)
+      const nodes = layoutRef.current.nodes
+      let target: (typeof nodes)[number] | null = null
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const n = nodes[i]
+        if (n.id === lk.from) continue
+        const pos = dragPosRef.current && dragPosRef.current.id === n.id ? dragPosRef.current : n
+        if (Math.hypot(pos.x - w.x, pos.y - w.y) <= n.radius + 10) {
+          target = n
+          break
+        }
+      }
+      if (target) {
+        addRelationRef.current(lk.from, target.id, relKindRef.current, relLabelRef.current.trim())
+      }
+      linkRef.current = null
+      setLink(null)
+    }
     const d = dragRef.current
     dragRef.current = null
     panRef.current = null
@@ -163,69 +299,106 @@ export function CharacterScreen() {
         onMoveShouldSetPanResponder: () => true,
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: (evt) => {
-          const ne = evt.nativeEvent as unknown as { locationX?: number; locationY?: number }
-          const sx = typeof ne.locationX === 'number' ? ne.locationX : 0
-          const sy = typeof ne.locationY === 'number' ? ne.locationY : 0
-          const w = toWorld(sx, sy, geomRef.current, viewRef.current)
+          const ne = evt.nativeEvent as unknown as NativeTouchEventLike
+          recordOrigin(ne)
+          const touches = stageTouches(evt)
+          if (touches.length >= 2) {
+            beginPinch(stagePointOf(touches[0]), stagePointOf(touches[1]))
+            return
+          }
+          const p = stagePointOf(ne)
+          const w = toWorld(p.x, p.y, geomRef.current, viewRef.current)
           const nodes = layoutRef.current.nodes
           let hit: (typeof nodes)[number] | null = null
           for (let i = nodes.length - 1; i >= 0; i--) {
             const n = nodes[i]
-            const p = dragPosRef.current && dragPosRef.current.id === n.id ? dragPosRef.current : n
-            if (Math.hypot(p.x - w.x, p.y - w.y) <= n.radius + 10) {
+            const np = dragPosRef.current && dragPosRef.current.id === n.id ? dragPosRef.current : n
+            if (Math.hypot(np.x - w.x, np.y - w.y) <= n.radius + 10) {
               hit = n
               break
             }
           }
           if (hit) {
             setSelectedChar(hit.id)
-            dragRef.current = {
-              id: hit.id,
-              offX: hit.x - w.x,
-              offY: hit.y - w.y,
-              startX: sx,
-              startY: sy,
-              moved: false,
+            if (interactRef.current === 'connect') {
+              const lp = { from: hit.id, x: w.x, y: w.y }
+              linkRef.current = lp
+              setLink(lp)
+              dragRef.current = null
+              panRef.current = null
+            } else {
+              dragRef.current = {
+                id: hit.id,
+                offX: hit.x - w.x,
+                offY: hit.y - w.y,
+                startX: p.x,
+                startY: p.y,
+                moved: false,
+              }
+              panRef.current = null
             }
-            panRef.current = null
           } else {
             dragRef.current = null
             panRef.current = {
-              startX: sx,
-              startY: sy,
+              startX: p.x,
+              startY: p.y,
               startTx: viewRef.current.tx,
               startTy: viewRef.current.ty,
               moved: false,
             }
           }
         },
+        // 第二根手指落下时 onResponderGrant 不会再次触发（只有 onResponderStart），
+        // 在此立即进入捏合，避免等到下一次 move 才建立起始距离。
+        onPanResponderStart: (evt) => {
+          const touches = stageTouches(evt)
+          if (touches.length >= 2 && !pinchRef.current) {
+            recordOrigin(evt.nativeEvent as unknown as TouchLike)
+            beginPinch(stagePointOf(touches[0]), stagePointOf(touches[1]))
+          }
+        },
         onPanResponderMove: (evt) => {
-          const ne = evt.nativeEvent as unknown as { locationX?: number; locationY?: number }
-          if (typeof ne.locationX !== 'number' || typeof ne.locationY !== 'number') return
-          const sx = ne.locationX
-          const sy = ne.locationY
+          const touches = stageTouches(evt)
+          if (touches.length >= 2) {
+            const a = stagePointOf(touches[0])
+            const b = stagePointOf(touches[1])
+            if (!pinchRef.current) beginPinch(a, b)
+            applyPinch(a, b)
+            return
+          }
+          if (pinchRef.current) return
+          const ne = evt.nativeEvent as unknown as NativeTouchEventLike
+          const p = stagePointOf(ne)
+          const lk = linkRef.current
+          if (lk) {
+            const w = toWorld(p.x, p.y, geomRef.current, viewRef.current)
+            const next = { from: lk.from, x: w.x, y: w.y }
+            linkRef.current = next
+            setLink(next)
+            return
+          }
           const d = dragRef.current
           if (d) {
-            if (!d.moved && Math.hypot(sx - d.startX, sy - d.startY) < 5) return
+            if (!d.moved && Math.hypot(p.x - d.startX, p.y - d.startY) < 5) return
             d.moved = true
-            const w = toWorld(sx, sy, geomRef.current, viewRef.current)
+            const w = toWorld(p.x, p.y, geomRef.current, viewRef.current)
             const pos = { id: d.id, x: w.x + d.offX, y: w.y + d.offY }
             dragPosRef.current = pos
             setDragPos(pos)
             return
           }
-          const p = panRef.current
-          if (p) {
-            const dx = sx - p.startX
-            const dy = sy - p.startY
-            if (!p.moved && Math.hypot(dx, dy) < 5) return
-            p.moved = true
+          const pn = panRef.current
+          if (pn) {
+            const dx = p.x - pn.startX
+            const dy = p.y - pn.startY
+            if (!pn.moved && Math.hypot(dx, dy) < 5) return
+            pn.moved = true
             const bs = geomRef.current.baseScale || 1
-            setView((v) => ({ ...v, tx: p.startTx + dx / bs, ty: p.startTy + dy / bs }))
+            setView((v) => ({ ...v, tx: pn.startTx + dx / bs, ty: pn.startTy + dy / bs }))
           }
         },
-        onPanResponderRelease: () => finishGesture(),
-        onPanResponderTerminate: () => finishGesture(),
+        onPanResponderRelease: (evt) => finishGesture(evt),
+        onPanResponderTerminate: (evt) => finishGesture(evt),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     []
@@ -297,6 +470,15 @@ export function CharacterScreen() {
 
   const posOf = (n: { id: string; x: number; y: number }) =>
     dragPos && dragPos.id === n.id ? { x: dragPos.x, y: dragPos.y } : { x: n.x, y: n.y }
+  const linkFromNode = link ? layout.nodes.find((n) => n.id === link.from) : null
+  const linkFromPos = linkFromNode ? posOf(linkFromNode) : null
+  function switchInteract(next: 'move' | 'connect') {
+    setInteract(next)
+    if (next === 'move') {
+      linkRef.current = null
+      setLink(null)
+    }
+  }
 
   return (
     <View style={styles.root}>
@@ -440,6 +622,22 @@ export function CharacterScreen() {
         <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
           <View style={styles.graphToolbar}>
             <Btn
+              label="移动节点"
+              small
+              kind={interact === 'move' ? 'primary' : 'default'}
+              onPress={() => switchInteract('move')}
+              style={{ marginRight: 6 }}
+              accessibilityLabel="移动节点"
+            />
+            <Btn
+              label="连线模式"
+              small
+              kind={interact === 'connect' ? 'primary' : 'default'}
+              onPress={() => switchInteract('connect')}
+              style={{ marginRight: 6 }}
+              accessibilityLabel="连线模式"
+            />
+            <Btn
               label="－"
               small
               onPress={() => zoomByDelta(-0.2)}
@@ -456,10 +654,28 @@ export function CharacterScreen() {
             <Btn label="重置视图" small onPress={resetView} style={{ marginRight: 6 }} accessibilityLabel="重置视图" />
             <Btn label="自动排布" small onPress={reflow} style={{ marginRight: 8 }} accessibilityLabel="自动排布" />
             <Text style={styles.dim}>
-              缩放 {Math.round(view.k * 100)}% · 拖动节点移动 · 空白处拖动平移
+              {interact === 'connect' ? '从一个节点拖到另一个节点即可连线' : '拖动节点移动 · 空白处拖动平移'} · 双指捏合缩放 · 缩放{' '}
+              {Math.round(view.k * 100)}%
             </Text>
           </View>
+          {interact === 'connect' ? (
+            <View style={styles.linkPanel}>
+              <Text style={styles.dim}>连线模式：按下方关系类型与说明，从一个节点拖到另一个节点松手即可创建关系。</Text>
+              <View style={styles.chipsWrap}>
+                {RELATION_KINDS.map((k) => (
+                  <Chip key={k} label={k} active={relKind === k} onPress={() => setRelKind(k)} />
+                ))}
+              </View>
+              <Field
+                label="关系说明（可选）"
+                value={relLabel}
+                onChangeText={setRelLabel}
+                placeholder="例如：青梅竹马 / 宿敌"
+              />
+            </View>
+          ) : null}
           <View
+            ref={stageRef}
             style={[styles.graphStage, { width: graphW, height: graphH }]}
             accessibilityLabel="关系图舞台"
             {...panResponder.panHandlers}
@@ -476,6 +692,17 @@ export function CharacterScreen() {
                     <G
                       transform={`translate(${500 + view.tx} ${340 + view.ty}) scale(${view.k}) translate(-500 -340)`}
                     >
+                      {link && linkFromPos ? (
+                        <Line
+                          x1={linkFromPos.x}
+                          y1={linkFromPos.y}
+                          x2={link.x}
+                          y2={link.y}
+                          stroke={colors.accent}
+                          strokeWidth={2}
+                          strokeDasharray="6 5"
+                        />
+                      ) : null}
                       {layout.edges.map((e) => {
                         const a0 = layout.nodes.find((n) => n.id === e.from)
                         const b0 = layout.nodes.find((n) => n.id === e.to)
@@ -670,6 +897,16 @@ const styles = StyleSheet.create({
   rowEnd: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: 10 },
   sectionTitle: { fontSize: 14, fontWeight: '700', color: colors.text },
   graphToolbar: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 },
+  linkPanel: {
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.sm,
+    paddingHorizontal: 8,
+    paddingTop: 6,
+    paddingBottom: 2,
+    marginBottom: 8,
+  },
   graphStage: {
     backgroundColor: colors.panel,
     borderWidth: 1,

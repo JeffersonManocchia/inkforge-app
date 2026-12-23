@@ -24,7 +24,7 @@ export type SyncCollection = 'book' | 'volume' | 'chapter' | 'character' | 'rela
 /** 应用顺序：父级在前（书籍 → 卷 → 章 → 其它），删除按相同顺序处理。 */
 export declare const SYNC_COLLECTIONS: SyncCollection[];
 /** 设置类单值记录（各自独立同步，避免一个字段的改动覆盖另一个字段）。 */
-export type SyncSettingId = 'sensitiveWords' | 'pomodoro' | 'feeSettings' | 'chapterNumberStyle';
+export type SyncSettingId = 'sensitiveWords' | 'pomodoro' | 'feeSettings' | 'chapterNumberStyle' | 'favoriteNamesOrder';
 export declare const SYNC_SETTING_IDS: SyncSettingId[];
 /** 本地抽取出的同步记录。 */
 export interface SyncRecord {
@@ -42,7 +42,10 @@ export interface RemoteSyncRecord {
     hash?: string;
     /** 墓碑：该条目已被删除。 */
     deleted: boolean;
-    /** 客户端写入时的更新时间（毫秒，仅用于参考；冲突判定以数据内 updatedAt 为准）。 */
+    /**
+     * 写入者记录的「规范化编辑时间」（毫秒）：本地设备时间减去该设备的时钟偏移（由服务端 updated_at 校准），
+     * 用于冲突判定，避免两端系统时钟偏差直接影响胜负；旧数据可能是未校准的原始时间。
+     */
     clientUpdatedAt?: number;
     /** 服务端单调递增的变更序号。 */
     seq: number;
@@ -57,10 +60,12 @@ export interface SyncPushRecord {
     deleted: boolean;
     clientUpdatedAt: number;
 }
-/** 同步基线：上次成功同步后的哈希表与已拉取到的服务端序号。 */
+/** 同步基线：上次成功同步后的哈希表、字段级哈希与已拉取到的服务端序号。 */
 export interface SyncBase {
     lastSeq: number;
     hashes: Record<string, string>;
+    /** 每条记录的顶层字段哈希（字段名 → 哈希）；用于三方字段级合并，缺省时回退为整条胜者。 */
+    fieldHashes?: Record<string, Record<string, string>>;
 }
 /** 一次合并中检测到的冲突及处理结果。 */
 export interface SyncConflict {
@@ -69,9 +74,16 @@ export interface SyncConflict {
     itemId: string;
     winner: 'local' | 'remote';
     reason: 'both-changed' | 'remote-deleted' | 'local-deleted';
+    /** 发生冲突的字段名（字段级合并时记录；章节正文冲突含 content; 整条冲突不填）。 */
+    fields?: string[];
     /** 章节冲突败者另存的新章节 id / 标题。 */
     copyId?: string;
     copyTitle?: string;
+}
+/** 三方合并可选参数。 */
+export interface ReconcileOptions {
+    /** 本机时钟偏移（毫秒）= 服务端时间 - 本机时间；提供后按规范化时间比较冲突新旧。 */
+    clockOffsetMs?: number;
 }
 export interface SyncApplySummary {
     upserts: number;
@@ -116,5 +128,5 @@ export declare function isStarterProject(project: ProjectData): boolean;
  * 三方合并（纯函数）：根据本地项目、上次同步基线与本次拉取到的远端变更，
  * 计算合并后的项目、需要推送的记录与新的同步基线。不修改传入对象。
  */
-export declare function reconcileSync(project: ProjectData, base: SyncBase | null | undefined, remote: RemoteSyncRecord[], now?: number): SyncReconcileResult;
+export declare function reconcileSync(project: ProjectData, base: SyncBase | null | undefined, remote: RemoteSyncRecord[], now?: number, opts?: ReconcileOptions): SyncReconcileResult;
 //# sourceMappingURL=engine.d.ts.map

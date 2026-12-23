@@ -45,6 +45,7 @@ const modules = [
   'pinyin',
   'proofread',
   'sync/adapter',
+  'sync/engine',
 ]
 
 rmSync(dest, { recursive: true, force: true })

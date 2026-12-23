@@ -23,7 +23,35 @@ type SyncRecordRow = CloudDatabase['Tables']['sync_records']['Row']
 
 const PULL_PAGE = 200
 const PUSH_BATCH = 100
+/** 单批推送的估算载荷上限（序列化后约 512KB）；超大章节单条自成一批。 */
+const PUSH_MAX_PAYLOAD = 512 * 1024
 const MAX_PULL_PAGES = 500
+
+type SyncInsertRow = CloudDatabase['Tables']['sync_records']['Insert']
+
+/** 按条数与估算载荷双重上限切分推送批次（避免一次请求体积过大）。 */
+function chunkPushRows(rows: SyncInsertRow[]): SyncInsertRow[][] {
+  const batches: SyncInsertRow[][] = []
+  let cur: SyncInsertRow[] = []
+  let curSize = 0
+  for (const row of rows) {
+    let size = 256
+    try {
+      size = JSON.stringify(row).length * 2 + 64
+    } catch {
+      size = 4096
+    }
+    if (cur.length && (cur.length >= PUSH_BATCH || curSize + size > PUSH_MAX_PAYLOAD)) {
+      batches.push(cur)
+      cur = []
+      curSize = 0
+    }
+    cur.push(row)
+    curSize += size
+  }
+  if (cur.length) batches.push(cur)
+  return batches
+}
 
 /** 当前登录用户（仅读取本机会话）。 */
 export async function fetchCloudUser(): Promise<CloudSyncUser | null> {
@@ -93,17 +121,20 @@ export interface PushResult {
   ok: boolean
   written: number
   error?: string
+  /** 本机时钟偏移（毫秒，服务端时间 - 本机时间）：按写入行 updated_at 与请求区间中点估算；无有效服务端时间时为 undefined。 */
+  clockOffsetMs?: number
 }
 
 /** 批量 upsert 待推送记录（含墓碑）。 */
 export async function pushSyncRecords(records: SyncPushRecord[]): Promise<PushResult> {
   if (!records.length) return { ok: true, written: 0 }
   let written = 0
+  const offsets: number[] = []
   try {
     const cloud = await getCloud()
     for (let i = 0; i < records.length; i += PUSH_BATCH) {
       const batch = records.slice(i, i + PUSH_BATCH)
-      const rows: CloudDatabase['Tables']['sync_records']['Insert'][] = batch.map((r) => ({
+      const rows: SyncInsertRow[] = batch.map((r) => ({
         id: r.key,
         collection: r.collection,
         item_id: r.itemId,
@@ -112,18 +143,39 @@ export async function pushSyncRecords(records: SyncPushRecord[]): Promise<PushRe
         deleted: r.deleted,
         client_updated_at: Math.round(r.clientUpdatedAt || 0),
       }))
-      const { data, error } = await cloud.database
-        .from('sync_records')
-        .upsert(rows, { onConflict: 'owner_id,collection,item_id' })
-        .select('id')
-      if (error) return { ok: false, written, error: error.message || '上传到云端失败' }
-      const saved = Array.isArray(data) ? data.length : 0
-      if (saved < rows.length) {
-        return { ok: false, written, error: '云端拒绝了部分写入（可能登录已过期或无权写入）' }
+      for (const chunk of chunkPushRows(rows)) {
+        const sentAt = Date.now()
+        const { data, error } = await cloud.database
+          .from('sync_records')
+          .upsert(chunk, { onConflict: 'owner_id,collection,item_id' })
+          .select('id, updated_at')
+        const recvAt = Date.now()
+        if (error) return { ok: false, written, error: error.message || '上传到云端失败' }
+        const savedRows = (Array.isArray(data) ? data : []) as unknown as Array<{ updated_at?: unknown }>
+        const saved = savedRows.length
+        if (saved < chunk.length) {
+          return { ok: false, written, error: '云端拒绝了部分写入（可能登录已过期或无权写入）' }
+        }
+        for (const row of savedRows) {
+          const serverTs =
+            typeof row.updated_at === 'string'
+              ? Date.parse(row.updated_at)
+              : typeof row.updated_at === 'number'
+                ? row.updated_at
+                : NaN
+          if (!Number.isFinite(serverTs)) continue
+          const diff = serverTs - Math.round((sentAt + recvAt) / 2)
+          if (Math.abs(diff) <= 7 * 86400000) offsets.push(diff)
+        }
+        written += saved
       }
-      written += saved
     }
-    return { ok: true, written }
+    let clockOffsetMs: number | undefined
+    if (offsets.length) {
+      offsets.sort((a, b) => a - b)
+      clockOffsetMs = Math.round(offsets[Math.floor(offsets.length / 2)])
+    }
+    return { ok: true, written, clockOffsetMs }
   } catch (e) {
     return { ok: false, written, error: e instanceof Error ? e.message : String(e) }
   }

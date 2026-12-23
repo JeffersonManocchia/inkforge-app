@@ -24,9 +24,10 @@ export const SYNC_SETTING_IDS = [
     'pomodoro',
     'feeSettings',
     'chapterNumberStyle',
+    'favoriteNamesOrder',
 ];
 export function createEmptySyncBase() {
-    return { lastSeq: 0, hashes: {} };
+    return { lastSeq: 0, hashes: {}, fieldHashes: {} };
 }
 export function syncKey(collection, itemId) {
     return `${collection}:${itemId}`;
@@ -62,6 +63,16 @@ export function stableStringify(value) {
 /** 同步记录内容哈希：FNV-1a（core contentHash）× 稳定序列化。 */
 export function hashSyncData(data) {
     return contentHash(stableStringify(data));
+}
+/** 记录顶层字段哈希（字段名 → 哈希）；数组 / 原始值等非对象数据返回空表。 */
+function fieldHashesOf(data) {
+    const o = asObj(data);
+    const out = {};
+    for (const k of Object.keys(o)) {
+        if (o[k] !== undefined)
+            out[k] = hashSyncData(o[k]);
+    }
+    return out;
 }
 function asObj(v) {
     return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
@@ -227,6 +238,8 @@ function settingValue(project, id) {
             return project.feeSettings ?? { pricePerK: 30, dailyWords: 4000, daysPerMonth: 30 };
         case 'chapterNumberStyle':
             return project.chapterNumberStyle === 'arabic' ? 'arabic' : 'cn';
+        case 'favoriteNamesOrder':
+            return (project.favoriteNames ?? []).map(favoriteNameItemId);
     }
 }
 /**
@@ -566,6 +579,25 @@ function applyUpsert(draft, collection, itemId, data, summary) {
                 summary.upserts++;
                 return;
             }
+            if (itemId === 'favoriteNamesOrder') {
+                const ids = Array.isArray(data) ? data.filter((x) => typeof x === 'string') : [];
+                if (ids.length) {
+                    const byId = new Map(draft.favoriteNames.map((n) => [favoriteNameItemId(n), n]));
+                    const ordered = [];
+                    for (const id of ids) {
+                        const n = byId.get(id);
+                        if (n) {
+                            ordered.push(n);
+                            byId.delete(id);
+                        }
+                    }
+                    for (const n of byId.values())
+                        ordered.push(n);
+                    draft.favoriteNames = ordered;
+                }
+                summary.upserts++;
+                return;
+            }
             summary.skipped++;
             return;
         }
@@ -761,9 +793,22 @@ function applyPlan(project, ops, pendingCopies, now) {
  * 三方合并（纯函数）：根据本地项目、上次同步基线与本次拉取到的远端变更，
  * 计算合并后的项目、需要推送的记录与新的同步基线。不修改传入对象。
  */
-export function reconcileSync(project, base, remote, now = Date.now()) {
+export function reconcileSync(project, base, remote, now = Date.now(), opts = {}) {
+    const calibrated = typeof opts.clockOffsetMs === 'number' && Number.isFinite(opts.clockOffsetMs);
+    const offset = calibrated ? opts.clockOffsetMs : 0;
+    const canonicalNow = now - offset;
     const baseSeq = base?.lastSeq ?? 0;
     const baseHashes = { ...(base?.hashes ?? {}) };
+    const baseFieldHashes = {};
+    if (base?.fieldHashes) {
+        for (const [k, m] of Object.entries(base.fieldHashes)) {
+            if (m && typeof m === 'object' && !Array.isArray(m))
+                baseFieldHashes[k] = { ...m };
+        }
+    }
+    const nextFieldHashes = {};
+    for (const [k, m] of Object.entries(baseFieldHashes))
+        nextFieldHashes[k] = { ...m };
     const localRecords = extractSyncRecords(project);
     const localMap = new Map(localRecords.map((r) => [r.key, r]));
     const remoteMap = new Map();
@@ -780,10 +825,162 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
             deleted,
             hash,
             seq: Number.isFinite(r.seq) ? r.seq : 0,
+            clientUpdatedAt: typeof r.clientUpdatedAt === 'number' && Number.isFinite(r.clientUpdatedAt) ? r.clientUpdatedAt : undefined,
         });
         if (Number.isFinite(r.seq) && r.seq > maxSeq)
             maxSeq = r.seq;
     }
+    /** 推送时写入的规范化编辑时间：设备时间减去时钟偏移（校准前保持原始时间）。 */
+    const pushClientTime = (data) => {
+        const t = timeOf(data);
+        if (Number.isFinite(t))
+            return calibrated ? t - offset : t;
+        return calibrated ? canonicalNow : now;
+    };
+    /** 冲突新旧比较：提供时钟偏移时优先用服务端对齐的规范化时间，否则沿用数据内 updatedAt。 */
+    const localWinsOver = (localData, rr) => {
+        if (calibrated) {
+            const ltRaw = timeOf(localData);
+            const lt = Number.isFinite(ltRaw) ? ltRaw - offset : canonicalNow;
+            const rt = rr.clientUpdatedAt != null && Number.isFinite(rr.clientUpdatedAt)
+                ? rr.clientUpdatedAt
+                : timeOf(rr.data);
+            if (Number.isFinite(lt) && Number.isFinite(rt))
+                return lt >= rt;
+            return true;
+        }
+        const lt = timeOf(localData);
+        const rt = timeOf(rr.data);
+        if (Number.isFinite(lt) && Number.isFinite(rt))
+            return lt >= rt;
+        return true;
+    };
+    /**
+     * 基于基线字段哈希做字段级三方合并：
+     * 双方各自改动的字段都保留，只有同一字段双方改成不同值才算字段冲突（按较新的整条记录取值）。
+     * 章节的 content / contentHtml 作为耦合整体处理，两者都改则返回 contentConflict 由调用方保留副本。
+     * 返回 null 表示缺少基线字段哈希或数据形态不支持，回退到整条胜者逻辑。
+     */
+    const mergeConflictFields = (key, collection, local, rr) => {
+        if (collection === 'setting')
+            return null;
+        const bf = baseFieldHashes[key];
+        if (!bf)
+            return null;
+        const ld = asObj(local.data);
+        const rd = asObj(rr.data);
+        if (!Object.keys(ld).length || !Object.keys(rd).length)
+            return null;
+        const lf = fieldHashesOf(local.data);
+        const rf = fieldHashesOf(rr.data);
+        const winner = localWinsOver(local.data, rr) ? 'local' : 'remote';
+        const winnerObj = winner === 'local' ? ld : rd;
+        const has = (obj, f) => Object.prototype.hasOwnProperty.call(obj, f) && obj[f] !== undefined;
+        const stateOf = (side, obj, f) => has(obj, f) ? side[f] : ABSENT;
+        const merged = {};
+        const conflictedFields = [];
+        const fieldKeys = new Set([...Object.keys(bf), ...Object.keys(ld), ...Object.keys(rd)]);
+        const mergeOne = (f) => {
+            const bs = bf[f] ?? ABSENT;
+            const ls = stateOf(lf, ld, f);
+            const rs = stateOf(rf, rd, f);
+            const lc = ls !== bs;
+            const rc = rs !== bs;
+            if (!lc && !rc) {
+                if (has(ld, f))
+                    merged[f] = ld[f];
+                else if (has(rd, f))
+                    merged[f] = rd[f];
+                return;
+            }
+            if (lc && !rc) {
+                if (has(ld, f))
+                    merged[f] = ld[f];
+                return;
+            }
+            if (!lc && rc) {
+                if (has(rd, f))
+                    merged[f] = rd[f];
+                return;
+            }
+            if (ls === rs) {
+                if (has(ld, f))
+                    merged[f] = ld[f];
+                return;
+            }
+            conflictedFields.push(f);
+            if (has(winnerObj, f))
+                merged[f] = winnerObj[f];
+        };
+        let contentConflict = false;
+        if (collection === 'chapter') {
+            const contentFields = ['content', 'contentHtml'];
+            for (const f of fieldKeys) {
+                if (f === 'content' || f === 'contentHtml' || f === 'updatedAt' || f === 'rev' || f === 'hash')
+                    continue;
+                mergeOne(f);
+            }
+            const sideChanged = (side, obj) => contentFields.some((f) => stateOf(side, obj, f) !== (bf[f] ?? ABSENT));
+            const lc = sideChanged(lf, ld);
+            const rc = sideChanged(rf, rd);
+            let source = null;
+            if (lc && rc) {
+                const sameContent = stateOf(lf, ld, 'content') === stateOf(rf, rd, 'content');
+                const sameHtml = stateOf(lf, ld, 'contentHtml') === stateOf(rf, rd, 'contentHtml');
+                if (sameContent && sameHtml)
+                    source = ld;
+                else {
+                    contentConflict = true;
+                    source = winner === 'local' ? ld : rd;
+                }
+            }
+            else if (lc)
+                source = ld;
+            else if (rc)
+                source = rd;
+            else
+                source = ld;
+            for (const f of contentFields) {
+                if (has(source, f))
+                    merged[f] = source[f];
+            }
+            if (contentConflict) {
+                // 正文冲突已由较新一方胜出：整条元数据沿用胜者，避免把败者 rev / updatedAt 混进胜者章节
+                const w = winner === 'local' ? ld : rd;
+                if (typeof w.updatedAt === 'number')
+                    merged.updatedAt = w.updatedAt;
+                if (typeof w.rev === 'number')
+                    merged.rev = w.rev;
+                if (typeof w.hash === 'string')
+                    merged.hash = w.hash;
+                else if (typeof merged.content === 'string')
+                    merged.hash = contentHash(merged.content);
+            }
+            else {
+                const upd = [timeOf(ld), timeOf(rd)].filter((x) => Number.isFinite(x));
+                if (upd.length)
+                    merged.updatedAt = Math.max(...upd);
+                if (typeof ld.rev === 'number' || typeof rd.rev === 'number') {
+                    merged.rev = Math.max(typeof ld.rev === 'number' ? ld.rev : 0, typeof rd.rev === 'number' ? rd.rev : 0);
+                }
+                if (typeof source.hash === 'string')
+                    merged.hash = source.hash;
+                else if (typeof merged.content === 'string')
+                    merged.hash = contentHash(merged.content);
+            }
+        }
+        else {
+            for (const f of fieldKeys) {
+                if (f === 'updatedAt')
+                    continue;
+                mergeOne(f);
+            }
+            const upd = [timeOf(ld), timeOf(rd)].filter((x) => Number.isFinite(x));
+            if (upd.length)
+                merged.updatedAt = Math.max(...upd);
+        }
+        return { merged, conflictedFields, contentConflict, winner };
+    };
     const hasBase = Object.keys(baseHashes).length > 0 || baseSeq > 0;
     const remoteHasData = Array.from(remoteMap.values()).some((r) => !r.deleted);
     // 从未同步过的示例项目：云端没有数据时什么都不做（不把示例书推上去）；云端有数据时直接采用云端。
@@ -797,7 +994,7 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
                 push: [],
                 pushedUpserts: 0,
                 pushedDeletes: 0,
-                base: { lastSeq: Math.max(baseSeq, maxSeq), hashes: baseHashes },
+                base: { lastSeq: Math.max(baseSeq, maxSeq), hashes: baseHashes, fieldHashes: nextFieldHashes },
                 conflicts: [],
                 applied: { upserts: 0, deletes: 0, skipped: 0 },
                 adopted: false,
@@ -841,9 +1038,10 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
             hash: rec.hash,
             data: rec.data,
             deleted: false,
-            clientUpdatedAt: itemTime(rec.data, now),
+            clientUpdatedAt: pushClientTime(rec.data),
         });
         nextHashes[key] = rec.hash;
+        nextFieldHashes[key] = fieldHashesOf(rec.data);
     };
     const pushTombstone = (key, collection, itemId) => {
         push.push({
@@ -853,13 +1051,18 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
             hash: DELETED,
             data: null,
             deleted: true,
-            clientUpdatedAt: now,
+            clientUpdatedAt: calibrated ? canonicalNow : now,
         });
         nextHashes[key] = DELETED;
+        delete nextFieldHashes[key];
     };
     const applyRemote = (key, rr) => {
         applyOps.push({ collection: rr.collection, itemId: rr.itemId, deleted: rr.deleted, data: rr.data });
         nextHashes[key] = rr.deleted ? DELETED : rr.hash;
+        if (rr.deleted)
+            delete nextFieldHashes[key];
+        else
+            nextFieldHashes[key] = fieldHashesOf(rr.data);
     };
     for (const key of keys) {
         const { collection, itemId } = parseKey(key);
@@ -871,8 +1074,12 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
         const remoteState = rr ? (rr.deleted ? DELETED : rr.hash) : baseline;
         const localChanged = localState !== baseline;
         const remoteChanged = remoteState !== baseline;
-        if (!localChanged && !remoteChanged)
+        if (!localChanged && !remoteChanged) {
+            // 迁移：旧基线没有字段哈希时，逐步补齐，后续冲突即可做字段级合并
+            if (!nextFieldHashes[key] && local)
+                nextFieldHashes[key] = fieldHashesOf(local.data);
             continue;
+        }
         if (localChanged && !remoteChanged) {
             if (localState === DELETED)
                 pushTombstone(key, collection, itemId);
@@ -887,6 +1094,10 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
         // 两端都有改动
         if (localState === remoteState) {
             nextHashes[key] = localState;
+            if (localState === DELETED)
+                delete nextFieldHashes[key];
+            else if (local)
+                nextFieldHashes[key] = fieldHashesOf(local.data);
             continue;
         }
         if (localState === DELETED && remoteState !== DELETED && rr) {
@@ -901,11 +1112,49 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
             conflicts.push({ key, collection, itemId, winner: 'local', reason: 'remote-deleted' });
             continue;
         }
-        // 两端都修改且内容不同
+        // 两端都修改且内容不同：优先字段级三方合并（各自改不同字段时都保留），同一字段冲突才按较新者取值
+        const fm = local && rr ? mergeConflictFields(key, collection, local, rr) : null;
+        if (fm) {
+            const fields = collection === 'chapter' && fm.contentConflict
+                ? Array.from(new Set([...fm.conflictedFields, 'content']))
+                : fm.conflictedFields;
+            if (fields.length || fm.contentConflict) {
+                conflicts.push({ key, collection, itemId, winner: fm.winner, reason: 'both-changed', fields });
+            }
+            if (collection === 'chapter' && local && rr && fm.contentConflict) {
+                pendingCopies.push({
+                    loser: asObj(fm.winner === 'local' ? rr.data : local.data),
+                    winnerChapterId: itemId,
+                    conflictIndex: conflicts.length - 1,
+                });
+            }
+            const mergedData = compact(fm.merged);
+            const mergedHash = hashSyncData(mergedData);
+            if (mergedHash === rr.hash) {
+                // 合并结果与远端一致：直接应用远端
+                applyRemote(key, rr);
+            }
+            else {
+                // 合并结果与远端不同：把合并结果推回云端（若与本地相同则只推不写，否则同时应用到本地）
+                if (mergedHash !== local.hash) {
+                    applyOps.push({ collection, itemId, deleted: false, data: mergedData });
+                }
+                push.push({
+                    key,
+                    collection,
+                    itemId,
+                    hash: mergedHash,
+                    data: mergedData,
+                    deleted: false,
+                    clientUpdatedAt: pushClientTime(mergedData),
+                });
+                nextHashes[key] = mergedHash;
+                nextFieldHashes[key] = fieldHashesOf(mergedData);
+            }
+            continue;
+        }
         if (collection === 'chapter' && local && rr) {
-            const lt = timeOf(local.data);
-            const rt = timeOf(rr.data);
-            const localWins = Number.isFinite(lt) && Number.isFinite(rt) ? lt >= rt : true;
+            const localWins = localWinsOver(local.data, rr);
             conflicts.push({ key, collection, itemId, winner: localWins ? 'local' : 'remote', reason: 'both-changed' });
             if (localWins) {
                 pushLocal(key, local);
@@ -925,11 +1174,7 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
             }
             continue;
         }
-        const lt = local ? timeOf(local.data) : NaN;
-        const rt = rr ? timeOf(rr.data) : NaN;
-        let localWins = true;
-        if (Number.isFinite(lt) && Number.isFinite(rt))
-            localWins = lt >= rt;
+        const localWins = local && rr ? localWinsOver(local.data, rr) : true;
         if (local && localWins) {
             pushLocal(key, local);
             conflicts.push({ key, collection, itemId, winner: 'local', reason: 'both-changed' });
@@ -958,9 +1203,10 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
             hash: cp.hash,
             data: cp.data,
             deleted: false,
-            clientUpdatedAt: now,
+            clientUpdatedAt: calibrated ? canonicalNow : now,
         });
         nextHashes[key] = cp.hash;
+        nextFieldHashes[key] = fieldHashesOf(cp.data);
         const cf = conflicts[cp.conflictIndex];
         if (cf) {
             cf.copyId = cp.chapter.id;
@@ -974,7 +1220,7 @@ export function reconcileSync(project, base, remote, now = Date.now()) {
         push,
         pushedUpserts: push.filter((p) => !p.deleted).length,
         pushedDeletes: push.filter((p) => p.deleted).length,
-        base: { lastSeq: maxSeq, hashes: nextHashes },
+        base: { lastSeq: maxSeq, hashes: nextHashes, fieldHashes: nextFieldHashes },
         conflicts,
         applied: summary,
         adopted,

@@ -1043,3 +1043,69 @@ npx expo export --platform android
 5. **新设备采用云端**：清数据 / 新装首启显示示例书 → 登录后应变为云端作品，且云端不出现示例书。
 6. **自动同步开关**：关闭后本地改动不自动上传，点「立即同步」才上传；重启应用设置仍保留。
 7. **360 宽小屏**：设置页云同步卡片、自动同步开关、登录弹层均不溢出。
+
+---
+
+## 2026-12-24 关系图连线 / 双指捏合 + 云同步增强（分支 `feat/graph-sync-enhance`，待真机复测）
+
+**设计**
+
+- 关系图（移动 `src/screens/CharacterScreen.tsx` / 桌面 `apps/desktop/src/renderer/components/CharacterWorkspace.vue`）：
+  - 移动端新增「移动节点 / 连线模式」切换。连线模式下从一个节点按下拖到另一节点松手即创建关系；拖动过程显示跟随指针的临时虚线；工具栏下方展开关系类型（亲属 / 师徒 / 盟友 / 敌对 / 爱慕 / 君臣 / 其他）与可选关系说明输入，新关系使用所选类型与说明。
+  - 两端均支持双指捏合缩放（40%–240%，以两指中点为锚点，缩放时锚点世界坐标不动），与既有按钮缩放、重置、自动排布、节点拖拽、空白平移并存。
+  - 手势生命周期：第二根手指落下即在 `onPanResponderStart` 进入捏合（不等待下一次 move），首帧 move 立即生效；单指 / 双指切换时清理拖拽、平移、临时连线状态；松手时按最终指针世界坐标命中目标节点（半径 + 10）决定是否建边。
+  - Web 端（Expo Web）在舞台元素上以非被动 `touchmove` 监听阻止浏览器默认滚动与页面级捏合缩放（仅 `Platform.OS === 'web'` 生效，原生端无此问题），避免浏览器 visual viewport 缩放造成后续点击 / 触摸命中错位。
+- 云同步引擎（`packages/core/src/sync/engine.ts`，移动端 `src/core` 同步产物）：
+  - 字段级三方合并：基线新增 `fieldHashes`（每条目各字段哈希）。本机与远端只改同一条目的不同字段时两端改动都保留；同一字段两端改成不同值才按冲突处理（整条较新者胜出）。章节正文（`content / contentHtml`）视为耦合整体：标题等元数据可字段合并；正文两端都改且不同则保留「（云端冲突副本）」，元数据取较新一方。`SyncConflict.fields` 记录冲突字段；旧基线首次同步自动补齐 `fieldHashes`。
+  - 收藏名保序：新增设置条目 `favoriteNamesOrder`（收藏 id 顺序），拉取后按给定 id 顺序重排本机收藏名。
+  - 时钟偏移校准：推送时按服务端返回的 `updated_at` 与请求起止中点差值取中位数估算 `clockOffsetMs`，持久化到本机同步元数据；推送的 `clientUpdatedAt` 与后续冲突比较均按该偏移对齐服务端时间。
+  - 失败重试与可观测：`syncLastError / lastError` 记录最近错误，`syncRetryCount / retryCount` 记录连续失败次数；自动同步开启时失败按 2s / 4s / 8s / 15s 指数退避自动重试，最多 4 次，成功或手动同步后清零；桌面同步弹窗与移动设置页展示「最近错误」与重试提示。
+  - 前台周期拉取：桌面 `App.vue` 与移动 `App.tsx` 每 15 秒在前台且已登录时触发拉取（沿用 30 秒节流）；推送按 100 条与约 512KB 载荷双上限切批；`.select('id, updated_at')` 同时校验写入行数。
+  - 云端旧表 `books / chapters` 已确认 0 行并删除，仅保留 `sync_records`。
+
+**改动**
+
+| 文件 | 改动 |
+|---|---|
+| `packages/core/src/sync/engine.ts`、`engine.test.ts`（桌面） | 字段级合并（`fieldHashes` / `SyncConflict.fields` / 章节正文冲突保留副本）、`favoriteNamesOrder`、`ReconcileOptions.clockOffsetMs`、旧基线迁移；新增 6 个用例（引擎 25 个） |
+| `apps/desktop/src/renderer/cloudAdapter.ts` | 推送按条数 / 载荷切批、`.select('id, updated_at')`、写入行数校验、中位数估算 `clockOffsetMs` |
+| `apps/desktop/src/renderer/store.ts` | `SyncMeta.clockOffsetMs`、`syncLastError / syncRetryCount`、指数退避自动重试、成功清零、`reconcileSync` 传入时钟偏移 |
+| `apps/desktop/src/renderer/App.vue` | 同步弹窗展示最近错误与连续失败次数、说明更新为「前台每 30 秒自动拉取」、前台 15 秒轮询触发 `onForeground` |
+| `apps/desktop/src/renderer/components/CharacterWorkspace.vue` | 双指捏合缩放（pointer 捕获、两指中点锚定），保留原有按钮 / 拖拽 / 平移 |
+| `src/cloudAdapter.ts`（移动） | 同桌面端切批、写入校验与 `clockOffsetMs` 估算 |
+| `src/sync.ts`（移动） | `clockOffsetMs`、`retryCount / lastError`、`failSync` 指数退避重试、成功清零、清理重试计时器 |
+| `App.tsx`（移动） | 前台每 15 秒触发 `foregroundSync`（30 秒节流） |
+| `src/screens/CharacterScreen.tsx`（移动） | 连线模式（工具切换、关系类型与说明、临时虚线、目标命中建边）、双指捏合缩放（`onPanResponderStart` 建立捏合、首帧 move 生效）、Web 端阻止舞台默认触摸滚动 / 缩放 |
+| `src/core/**`、`scripts/sync-core.mjs`（移动） | 重新同步核心产物；`sync-core.mjs` 模块表补上 `sync/engine`，避免同步时误删引擎产物 |
+| `docs/real-device-testing.md`、`README.md` | 本轮记录与说明更新 |
+
+**验证（本机无 Android SDK，未出 APK / 未上真机）**
+
+- 核心单测：桌面 `npm test -w @inkforge/core` **123/123** 通过（引擎 25，其中新增字段级合并 / 收藏名顺序 / 时钟校准 / 旧基线迁移 6 个）。
+- 类型检查与构建：桌面 `npx vue-tsc --noEmit -p apps/desktop/tsconfig.json` 0 错、`npm run build` 通过；移动 `npx tsc --noEmit` 0 错；`npx expo export --platform web` 与 `--platform android`（产物 3.4MB hbc）均成功。
+- 关系图无头 Chrome 交互验证（真实指针 / 触摸事件序列 + 截图）：
+  - 桌面（`apps/desktop/out/renderer` + `window.inkforge` 桩）：双指捏合 100% → 150%（`transform` 同步为 `translate(-209.76 -170) scale(1.5)`）；连线模式从节点 A 拖到节点 B 后图例由「2 人 · 0 条关系」变为「2 人 · 1 条关系」，关系行出现「萧炎 盟友 药老」；重置视图回到 100%；无页面异常 / `console.error`。
+  - 移动 Web（`expo export --platform web` + CDP 触摸事件）：双指捏合 100% → 150%（`transform` 变为 `translate(500 340) scale(1.5) translate(-500 -340)`，居中锚定）；重置视图回 100%；连线模式节点 A → B 后关系数为 1，出现「萧炎 盟友 药老」与「关系列表（1）」；截图确认工具栏、关系类型面板、关系图与关系列表布局正常；无异常 / `console.error`。
+- 云同步无头端到端（沿用页面注入 mock 云服务 + 真实渲染产物）：
+  - 桌面 **11/11**：原有 9 项回归全过（首推 9 条含 `setting:favoriteNamesOrder`、远端修改拉取、改名自动同步、退出清基线）＋ E1 服务端快 5 分钟时推送后落盘 `clockOffsetMs=300000` ＋ E2 拉取失败时弹窗显示「最近错误：模拟网络故障（连续失败 1 次）」与 2 秒重试提示，退避重试成功后错误清除。
+  - 移动 **30/30**：原 28 项回归全过（登录 / 首次上传 9 条 / 本地自动上传 / 拉取 / 同章冲突副本 / 刷新恢复 / 退出 / 新设备采用云端 / 360 宽）＋ D6 时钟偏移 `clockOffsetMs=300000` ＋ D7 失败提示「同步失败：模拟网络故障（2 秒后第 1 次重试）」与「最近错误：模拟网络故障」，重试成功后清除。
+- 云端数据库：`sync_records` 0 行、`books` / `chapters` 0 行后执行 `DROP TABLE IF EXISTS public.books, public.chapters`，当前仅剩 `sync_records`（RLS 开启）。
+
+**验证限制**
+
+- 手势验证在无头 Chrome 的触摸 / 指针模拟下完成，尚未在 Android 真机验证多指触控手感、滚动容器与手势冲突、低端机帧率。
+- 云同步 mock 覆盖了 SDK auth 与 PostgREST 协议形状，未用真实邮箱登录、未在真实网络下验证时钟偏移估算（以 mock 服务端时间快 5 分钟验证）与真实断网重试。
+- 字段级合并为「字段哈希」级，不是字段独立 CRDT；章节正文冲突仍整章取较新者 + 副本；`updatedAt` 仍取客户端时间（经偏移校准后比较）。
+- 桌面端仍未启动 Electron 实机；旧表删除为一次性操作，不可恢复（删除前两表均 0 行）。
+
+**真机复测清单**
+
+1. 移动端人物页 → 人物关系图：单指拖节点、空白平移、按钮缩放正常；点「连线模式」展开类型与说明，从一人拖到另一人松手出现关系（类型 / 说明正确）；松手在空白不建边；双指捏合放大 / 缩小跟随两指中点，松手后不回弹；切回「移动节点」后拖拽正常。
+2. 桌面端人物关系图：双指触控板捏合缩放（或触屏）与按钮缩放一致，滚轮缩放仍可用；连线模式、重置、自动排布、节点拖拽均正常。
+3. 双向同步回归：两端同邮箱登录；手机改正文约 3 秒后桌面拉取到；桌面改另一字段（如人物外貌 / 章节标题）而手机同时改正文，同步后两端应同时保留两处改动且不生成冲突副本；同一字段两端改不同值才生成副本。
+4. 收藏名：桌面调整收藏顺序后同步到手机，手机取名页收藏顺序与桌面一致。
+5. 时钟偏移：将一端设备时间调快 / 调慢数分钟后再做并发修改，冲突胜负应与真实编辑先后一致（不再被本地时钟偏移误导）；同步元数据 `clockOffsetMs` 有合理数值。
+6. 弱网 / 断网重试：断网时点「立即同步」应显示「同步失败…（2 秒后第 1 次重试）」与「最近错误」，恢复网络后约 2 秒自动重试成功并清除错误；连续失败达到 4 次后停止自动重试并提示可手动重试；切后台 / 关闭自动同步后不再自动重试。
+7. 前台周期拉取：停留在应用内不操作，另一端修改后约 30 秒内本端应拉到（桌面 15 秒轮询 + 30 秒节流；移动同）。
+8. 大章节推送：单章正文超过约 512KB 时仍能完整上传 / 拉取，不出现部分写入。
+9. 真实云端：用真实邮箱验证码登录后确认首推写入 `sync_records`（本轮清理后表为空，旧表已删除不影响同步）。

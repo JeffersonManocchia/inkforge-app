@@ -52,6 +52,8 @@ interface SyncMeta {
   lastSyncAt: number
   autoSync: boolean
   userId?: string
+  /** 本机时钟偏移（毫秒，服务端时间 - 本机时间）：用于把冲突时间对齐到服务端时钟。 */
+  clockOffsetMs?: number
 }
 
 function emptyMeta(): SyncMeta {
@@ -69,12 +71,25 @@ async function readMeta(): Promise<SyncMeta> {
     if (src && typeof src === 'object') {
       for (const [k, v] of Object.entries(src)) if (typeof v === 'string') hashes[k] = v
     }
+    const fieldHashes: Record<string, Record<string, string>> = {}
+    const fsrc = d.base && typeof d.base === 'object' ? (d.base as Partial<SyncBase>).fieldHashes : undefined
+    if (fsrc && typeof fsrc === 'object') {
+      for (const [k, m] of Object.entries(fsrc)) {
+        if (m && typeof m === 'object' && !Array.isArray(m)) {
+          const mm: Record<string, string> = {}
+          for (const [f, h] of Object.entries(m as Record<string, unknown>)) if (typeof h === 'string') mm[f] = h
+          if (Object.keys(mm).length) fieldHashes[k] = mm
+        }
+      }
+    }
     const lastSeq = Number(d.base?.lastSeq)
     return {
-      base: { lastSeq: Number.isFinite(lastSeq) && lastSeq > 0 ? lastSeq : 0, hashes },
+      base: { lastSeq: Number.isFinite(lastSeq) && lastSeq > 0 ? lastSeq : 0, hashes, fieldHashes },
       lastSyncAt: typeof d.lastSyncAt === 'number' ? d.lastSyncAt : 0,
       autoSync: d.autoSync !== false,
       userId: typeof d.userId === 'string' ? d.userId : undefined,
+      clockOffsetMs:
+        typeof d.clockOffsetMs === 'number' && Number.isFinite(d.clockOffsetMs) ? d.clockOffsetMs : undefined,
     }
   } catch {
     return emptyMeta()
@@ -93,6 +108,10 @@ let metaCache: SyncMeta | null = null
 let metaLoading: Promise<SyncMeta> | null = null
 let syncInFlight = false
 let autoTimer: ReturnType<typeof setTimeout> | null = null
+let syncRetryTimer: ReturnType<typeof setTimeout> | null = null
+const MAX_SYNC_RETRIES = 4
+const RETRY_DELAYS_MS = [2000, 4000, 8000, 15000]
+let retryCount = 0
 let lastForegroundAt = 0
 let listenerBound = false
 
@@ -161,6 +180,8 @@ interface SyncState {
   lastSyncAt: number
   statusText: string
   lastError: string
+  /** 连续失败次数（自动重试计数），成功后清零。 */
+  retryCount: number
   summary: SyncSummary | null
   /** 邮箱验证码登录弹层是否打开（与 AI 弹层同样按需挂载，保证叠放次序） */
   sheetOpen: boolean
@@ -169,7 +190,7 @@ interface SyncState {
   closeSheet: () => void
   init: () => Promise<void>
   setAutoSync: (on: boolean) => void
-  syncNow: (opts?: { auto?: boolean }) => Promise<SyncOutcome>
+  syncNow: (opts?: { auto?: boolean; retry?: boolean }) => Promise<SyncOutcome>
   sendCode: (email: string) => Promise<{ ok: boolean; error?: string; verificationId?: string; isExistingUser?: boolean }>
   verifyCode: (args: {
     email: string
@@ -188,6 +209,7 @@ export const useSync = create<SyncState>((set, get) => ({
   lastSyncAt: 0,
   statusText: '未登录云端',
   lastError: '',
+  retryCount: 0,
   summary: null,
   sheetOpen: false,
 
@@ -232,11 +254,12 @@ export const useSync = create<SyncState>((set, get) => ({
     const meta = metaCache ?? emptyMeta()
     metaCache = { ...meta, autoSync: on }
     set({ autoSync: on })
+    if (!on) clearSyncRetry()
     void writeMeta(metaCache)
     if (on) scheduleAutoSync()
   },
 
-  async syncNow(_opts) {
+  async syncNow(opts) {
     if (syncInFlight) return { ok: false, error: '正在同步中' }
     if (!get().initialized) return { ok: false, error: '同步尚未初始化' }
     if (!useProject.getState().loaded) return { ok: false, error: '草稿尚未载入完成' }
@@ -245,8 +268,10 @@ export const useSync = create<SyncState>((set, get) => ({
       clearTimeout(autoTimer)
       autoTimer = null
     }
+    clearSyncRetry()
+    if (!opts?.retry) retryCount = 0
     const startedAt = Date.now()
-    set({ syncing: true, statusText: '正在同步…', lastError: '' })
+    set({ syncing: true, statusText: '正在同步…', lastError: '', retryCount })
     try {
       let user = get().user
       if (!user) {
@@ -264,10 +289,12 @@ export const useSync = create<SyncState>((set, get) => ({
       const pull = await pullSyncRecords(base.lastSeq)
       if (!pull.ok) {
         const err = pull.error || '拉取云端数据失败'
-        set({ syncing: false, statusText: `同步失败：${err}`, lastError: err })
+        failSync(err)
         return { ok: false, error: err }
       }
-      const result = reconcileSync(snapshotProject(), base, pull.records, startedAt)
+      const result = reconcileSync(snapshotProject(), base, pull.records, startedAt, {
+        clockOffsetMs: meta.clockOffsetMs,
+      })
       const applied = result.applied.upserts + result.applied.deletes
       if (result.changed) {
         useProject.getState().applyMergedProject(result.project)
@@ -277,16 +304,25 @@ export const useSync = create<SyncState>((set, get) => ({
         set({ statusText: `正在上传 ${result.push.length} 项…` })
         const pr = await pushSyncRecords(result.push)
         if (!pr.ok) {
-          // 推送失败：不推进基线；已应用的远端合并结果仍落盘，下次同步自动重试
+          // 推送失败：不推进基线；已应用的远端合并结果仍落盘，下次同步自动重试推送
           if (result.changed) await useProject.getState().flush()
           const err = pr.error || '上传失败'
-          set({ syncing: false, statusText: `同步失败：${err}`, lastError: err })
+          failSync(err)
           return { ok: false, error: err, applied, conflicts: result.conflicts.length, changed: result.changed }
         }
         pushed = result.push.length
+        if (typeof pr.clockOffsetMs === 'number' && Number.isFinite(pr.clockOffsetMs)) {
+          meta.clockOffsetMs = pr.clockOffsetMs
+        }
       }
       const now = Date.now()
-      metaCache = { base: result.base, lastSyncAt: now, autoSync: get().autoSync, userId: user.id }
+      metaCache = {
+        base: result.base,
+        lastSyncAt: now,
+        autoSync: get().autoSync,
+        userId: user.id,
+        clockOffsetMs: meta.clockOffsetMs,
+      }
       await writeMeta(metaCache)
       const summary: SyncSummary = {
         pushed,
@@ -305,7 +341,8 @@ export const useSync = create<SyncState>((set, get) => ({
         if (result.conflicts.length) parts.push(`冲突 ${result.conflicts.length} 个（已保留副本）`)
         text = `同步完成：${parts.join('，')}`
       }
-      set({ syncing: false, lastSyncAt: now, summary, statusText: text, lastError: '' })
+      retryCount = 0
+      set({ syncing: false, lastSyncAt: now, summary, statusText: text, lastError: '', retryCount: 0 })
       return {
         ok: true,
         pushed,
@@ -316,7 +353,7 @@ export const useSync = create<SyncState>((set, get) => ({
       }
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e)
-      set({ syncing: false, statusText: `同步失败：${err}`, lastError: err })
+      failSync(err)
       return { ok: false, error: err }
     } finally {
       syncInFlight = false
@@ -363,12 +400,46 @@ export const useSync = create<SyncState>((set, get) => ({
       /* 即使远端退出失败也清理本地登录态 */
     }
     // 清空基线，避免下一个账号沿用上一个账号的同步基线
+    clearSyncRetry()
+    retryCount = 0
     const meta = metaCache ?? emptyMeta()
-    metaCache = { base: createEmptySyncBase(), lastSyncAt: 0, autoSync: meta.autoSync }
+    metaCache = { base: createEmptySyncBase(), lastSyncAt: 0, autoSync: meta.autoSync, clockOffsetMs: meta.clockOffsetMs }
     await writeMeta(metaCache)
-    set({ user: null, lastSyncAt: 0, summary: null, statusText: '已退出登录', lastError: '' })
+    set({ user: null, lastSyncAt: 0, summary: null, statusText: '已退出登录', lastError: '', retryCount: 0 })
   },
 }))
+
+function clearSyncRetry(): void {
+  if (syncRetryTimer) {
+    clearTimeout(syncRetryTimer)
+    syncRetryTimer = null
+  }
+}
+
+/** 同步失败：记录错误并按指数退避安排自动重试（仅登录且开启自动同步时）。 */
+function failSync(err: string): void {
+  retryCount += 1
+  const st = useSync.getState()
+  if (!st.user || !st.autoSync || retryCount > MAX_SYNC_RETRIES) {
+    const suffix = retryCount > MAX_SYNC_RETRIES ? `（已重试 ${MAX_SYNC_RETRIES} 次，可稍后手动重试）` : ''
+    useSync.setState({ syncing: false, statusText: `同步失败：${err}${suffix}`, lastError: err, retryCount })
+    return
+  }
+  const delay = RETRY_DELAYS_MS[Math.min(retryCount - 1, RETRY_DELAYS_MS.length - 1)]
+  clearSyncRetry()
+  useSync.setState({
+    syncing: false,
+    statusText: `同步失败：${err}（${Math.round(delay / 1000)} 秒后第 ${retryCount} 次重试）`,
+    lastError: err,
+    retryCount,
+  })
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null
+    const s = useSync.getState()
+    if (!s.user || !s.autoSync) return
+    void s.syncNow({ auto: true, retry: true })
+  }, delay)
+}
 
 /** 启动时离线 / 令牌过期未能恢复登录态：回到前台时段流重试恢复（30 秒内不重复）。 */
 let lastRestoreAttemptAt = 0

@@ -133,6 +133,14 @@ function Root() {
     return () => sub.remove()
   }, [flush])
 
+  // 前台周期拉取（配合 foregroundSync 内部 30 秒节流）：停留在应用内也能在约 30 秒内拿到另一端的改动
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (AppState.currentState === 'active' && useSync.getState().user) foregroundSync()
+    }, 15000)
+    return () => clearInterval(t)
+  }, [])
+
   if (!loaded) {
     return (
       <View style={styles.loading}>
